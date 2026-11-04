@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Build a native, self-contained LoudnessOffline application with Nuitka.
+
+    python build.py            # build for the current OS (Linux or Windows)
+
+Nuitka compiles the Python sources to C and then to machine code, so the
+distribution contains no .py/.pyc source files. Result:
+
+    dist/LoudnessOffline/                 the application folder
+        LoudnessOffline[.exe]             start this
+        ffmpeg/bin, ffmpeg/lib            bundled LGPL FFmpeg
+    dist/LoudnessOffline-<ver>-<os>-x64.zip|.tar.gz
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+APP = "LoudnessOffline"
+IS_WIN = os.name == "nt"
+PLAT = "windows" if IS_WIN else "linux"
+
+
+def version() -> str:
+    text = (ROOT / "loudnessoffline" / "__init__.py").read_text(encoding="utf-8")
+    return re.search(r'__version__ = "([^"]+)"', text).group(1)
+
+
+def main() -> int:
+    ver = version()
+    subprocess.run([sys.executable, str(ROOT / "tools" / "fetch_ffmpeg.py"), PLAT], check=True)
+    build_dir = ROOT / "build"
+    dist = ROOT / "dist"
+    shutil.rmtree(build_dir, ignore_errors=True)
+    out_dir = dist / APP
+    shutil.rmtree(out_dir, ignore_errors=True)
+
+    cmd = [
+        sys.executable, "-m", "nuitka",
+        "--standalone",
+        "--assume-yes-for-downloads",
+        "--no-deployment-flag=self-execution",  # our CLI uses -m for --mode
+        "--enable-plugin=pyside6",
+        "--include-qt-plugins=sensible",
+        "--noinclude-qt-translations",
+        "--python-flag=no_docstrings",
+        "--python-flag=-O",
+        "--nofollow-import-to=tkinter,unittest,pydoc,doctest,pytest",
+        f"--output-dir={build_dir}",
+        f"--output-filename={APP}",
+        f"--product-name={APP}",
+        f"--file-version={ver}",
+        f"--product-version={ver}",
+        "--file-description=EBU R128 loudness meter and normaliser",
+        "--copyright=LoudnessOffline",
+        str(ROOT / "app.py"),
+    ]
+    if IS_WIN:
+        cmd += [
+            f"--windows-icon-from-ico={ROOT / 'assets' / 'icon.ico'}",
+            # GUI app without a console window; when started from a terminal with
+            # --cli it attaches to that terminal so output is visible.
+            "--windows-console-mode=attach",
+        ]
+    else:
+        cmd += [f"--linux-icon={ROOT / 'assets' / 'icon.png'}"]
+    env = dict(os.environ)
+    # make tools installed into the build venv (e.g. pip's patchelf) visible to Nuitka
+    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
+    print(" ".join(cmd))
+    subprocess.run(cmd, check=True, cwd=ROOT, env=env)
+
+    built = build_dir / "app.dist"
+    shutil.move(str(built), out_dir)
+    shutil.copytree(ROOT / "vendor" / "ffmpeg" / PLAT, out_dir / "ffmpeg", symlinks=True)
+    shutil.copy2(ROOT / "README.md", out_dir / "README.md")
+    shutil.copy2(ROOT / "assets" / "icon.png", out_dir / "icon.png")
+    if not IS_WIN:
+        shutil.copy2(ROOT / "packaging" / "install-linux.sh", out_dir / "install-linux.sh")
+        (out_dir / "install-linux.sh").chmod(0o755)
+
+    leftovers = [p for p in out_dir.rglob("*") if p.suffix in (".py", ".pyc") and "loudnessoffline" in p.as_posix()]
+    if leftovers:
+        print("ERROR: application source leaked into the build:", leftovers, file=sys.stderr)
+        return 1
+
+    archive_base = dist / f"{APP}-{ver}-{PLAT}-x64"
+    if IS_WIN:
+        archive = archive_base.with_suffix(".zip")
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for p in sorted(out_dir.rglob("*")):
+                zf.write(p, Path(APP) / p.relative_to(out_dir))
+    else:
+        archive = Path(str(archive_base) + ".tar.gz")
+        with tarfile.open(archive, "w:gz") as tf:
+            tf.add(out_dir, arcname=APP)
+    print(f"\nBuilt {out_dir}\nArchive {archive} ({archive.stat().st_size / 1e6:.0f} MB)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
