@@ -31,8 +31,19 @@ conformed loudness and true-peak levels.
   - maximum momentary (400 ms) and short-term (3 s) loudness
   - PLR (peak-to-loudness ratio)
 - Colour-coded compliance against the target (loudness ± tolerance, true peak ≤ ceiling).
-- Presets: EBU R128 (−23 LUFS / −1 dBTP), EBU R128 s1 / streaming (−16 / −1),
-  ATSC A/85 (−24 / −2), podcast (−16 / −1.5), music streaming (−14 / −1), or custom values.
+- **Peak log**: where the true peak is highest, and every passage whose true peak exceeds the
+  ceiling. Each passage has its start and end, maximum, the time of the maximum and the channel or
+  track (e.g. A2). Positions are also given as **timecode** when the file carries one (e.g. XDCAM MXF
+  starting at 10:00:00:00), with drop-frame support. Time resolution is the meter's 100 ms frame.
+  The file list shows the number of passages ("Overs"). The full log is in the report, and can be
+  saved as its own CSV.
+- **Loudness graph**: momentary, short-term and integrated loudness over time, with the target
+  and its tolerance band. A true-peak strip underneath marks passages over the ceiling in red.
+  Hover for values and timecode, scroll to zoom, drag to pan, and switch between programmes and
+  source/output. Graphs can be saved as PNG, and the underlying 100 ms data as a CSV.
+- Presets: EBU R128 broadcast (−23 LUFS / **−3 dBTP**, the default), EBU R128 max. peak (−23 / −1),
+  EBU R128 s1 / streaming (−16 / −1), ATSC A/85 (−24 / −2), podcast (−16 / −1.5), music streaming
+  (−14 / −1), or custom values.
 - **Export conformed files**, with three processing modes:
   | Mode | What it does |
   |---|---|
@@ -48,7 +59,8 @@ conformed loudness and true-peak levels.
 - **Verified output**: every export is measured again. If a lossy encoder (AAC, MP3, AC-3, …)
   pushes the true peak over the ceiling or moves the loudness, the app corrects and re-exports
   (up to 4 passes) and keeps the best pass.
-- Reports in TXT, CSV or JSON, and a details pane for the selected files.
+- Reports in TXT (with the peak log), CSV or JSON (everything, including the peak log), and a
+  details pane for the selected files.
 - Command-line mode for batch jobs and scripts.
 
 ## Using the app
@@ -67,9 +79,10 @@ Source files are never overwritten.
 The same executable runs in command-line mode with `--cli`:
 
 ```
-LoudnessOffline --cli FILES... [-e] [-m both|loudness|limit] [-t -23] [-p -1]
+LoudnessOffline --cli FILES... [-e] [-m both|loudness|limit] [-t -23] [-p -3]
                 [-o OUTDIR] [-s _r128] [-y] [--no-clip] [--dual-mono]
                 [--pairing auto|pairs|streams] [-r report.json]
+                [--peak-log peaks.csv] [--loudness-log loudness.csv] [--graph GRAPH_DIR]
 ```
 
 Without `-e` it only measures. The exit code is 0 when everything conforms, 3 when something

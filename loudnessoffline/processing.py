@@ -43,7 +43,7 @@ EXPERIMENTAL = {"dca", "truehd", "mlp"}
 class Settings:
     mode: str = MODE_BOTH
     target_lufs: float = -23.0
-    true_peak: float = -1.0  # dBTP ceiling
+    true_peak: float = -3.0  # dBTP ceiling
     tolerance_lu: float = 0.5  # conformance tolerance for loudness
     attack_ms: float = 2.0
     release_ms: float = 100.0

@@ -23,5 +23,9 @@ for plat in $TARGETS; do
   docker run --rm -v "$ROOT:/src" $cache \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     "$image" /src/docker/build.sh "$plat"
+  if [ "$plat" = linux ]; then
+    echo "==> GUI start-up test on a bare Debian (real X11 platform plugin)"
+    "$ROOT/docker/test-linux-gui.sh" "$ROOT/dist/linux/LoudnessOffline"
+  fi
 done
 ls -la "$ROOT"/dist/*.tar.gz "$ROOT"/dist/*.zip 2>/dev/null || true

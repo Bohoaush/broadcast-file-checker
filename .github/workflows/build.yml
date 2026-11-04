@@ -60,9 +60,18 @@ jobs:
           $ff = "app\LoudnessOffline\ffmpeg\bin\ffmpeg.exe"
           & $ff -v error -f lavfi -i "sine=f=1000:d=5" -af "pan=stereo|c0=c0|c1=c0" -c:a pcm_s24le test.wav
           # GUI-subsystem exe: wait for it explicitly and check the exit code
-          $p = Start-Process -FilePath $exe -ArgumentList "--cli","test.wav","-e","-t","-23","-o","out","-r","out\report.json" -Wait -NoNewWindow -PassThru
+          $p = Start-Process -FilePath $exe -ArgumentList "--cli","test.wav","-e","-t","-23","-o","out","-r","out\report.json","--peak-log","out\logs\peaks.csv","--graph","out\graphs" -Wait -NoNewWindow -PassThru
           if ($p.ExitCode -ne 0) { throw "LoudnessOffline exited with $($p.ExitCode)" }
           if (-not (Test-Path out\test_r128.wav)) { throw "export missing" }
+          if (-not (Test-Path out\logs\peaks.csv)) { throw "peak log missing" }
+          $png = Get-ChildItem out\graphs\*.png
+          if ($png.Count -lt 2) { throw "graphs missing" }
+          $png | ForEach-Object { "{0}  {1} bytes" -f $_.Name, $_.Length }
+      - name: Upload graphs rendered on Windows (to check fonts/text by eye)
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke-test-graphs
+          path: out/graphs/*.png
           Get-Content out\report.json
       - name: GUI starts
         shell: pwsh

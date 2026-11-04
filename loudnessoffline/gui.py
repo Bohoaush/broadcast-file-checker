@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QRadioButton, QSplitter, QStyle, QToolBar, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget, QButtonGroup, QSizePolicy,
+    QVBoxLayout, QWidget, QButtonGroup, QSizePolicy, QTabWidget,
 )
 
 from . import __version__
@@ -25,7 +25,9 @@ from .processing import (
     MODE_BOTH, MODE_LIMIT, MODE_LOUDNESS, MODES, FileJob, Settings, analyze, export, fmt_db,
 )
 from .programs import PAIRING_AUTO, PAIRINGS
-from .report import fmt_duration, text_report, write_report
+from .analysis import peak_events
+from .graph import GraphData, LoudnessGraph, render_png
+from .report import fmt_duration, job_timecode, text_report, write_loudness_log, write_peak_log, write_report
 
 APP_NAME = "LoudnessOffline"
 
@@ -37,16 +39,19 @@ MEDIA_EXTS = {
 }
 
 PRESETS = [
-    ("EBU R128 broadcast (−23 LUFS, −1 dBTP)", -23.0, -1.0),
+    ("EBU R128 broadcast (−23 LUFS, −3 dBTP)", -23.0, -3.0),
+    ("EBU R128 max. peak (−23 LUFS, −1 dBTP)", -23.0, -1.0),
     ("EBU R128 s1 / streaming (−16 LUFS, −1 dBTP)", -16.0, -1.0),
     ("ATSC A/85 (−24 LKFS, −2 dBTP)", -24.0, -2.0),
     ("Podcast / spoken word (−16 LUFS, −1.5 dBTP)", -16.0, -1.5),
     ("Music streaming (−14 LUFS, −1 dBTP)", -14.0, -1.0),
 ]
 
-COL_FILE, COL_STATUS, COL_I, COL_LRA, COL_TP, COL_SP, COL_MM, COL_MS, COL_OI, COL_OTP, COL_DUR, COL_AUDIO = range(12)
-HEADERS = ["File", "Status", "Integrated", "LRA", "True peak", "Sample peak",
+(COL_FILE, COL_STATUS, COL_I, COL_LRA, COL_TP, COL_OVERS, COL_SP, COL_MM, COL_MS, COL_OI, COL_OTP,
+ COL_DUR, COL_AUDIO) = range(13)
+HEADERS = ["File", "Status", "Integrated", "LRA", "True peak", "Overs", "Sample peak",
            "Max M", "Max S", "Out integrated", "Out true peak", "Duration", "Audio"]
+SETTINGS_VERSION = 2  # 2: default true-peak ceiling changed from -1 to -3 dBTP
 
 GOOD = QColor(46, 160, 67)
 WARN = QColor(210, 140, 0)
@@ -227,6 +232,7 @@ class MainWindow(QMainWindow):
             COL_I: "Integrated (programme) loudness, LUFS",
             COL_LRA: "Loudness range, LU",
             COL_TP: "Maximum true peak (4× oversampled), dBTP",
+            COL_OVERS: "Passages whose true peak exceeds the ceiling (details in the report / peak log)",
             COL_SP: "Maximum sample peak, dBFS",
             COL_MM: "Maximum momentary loudness (400 ms), LUFS",
             COL_MS: "Maximum short-term loudness (3 s), LUFS",
@@ -252,9 +258,12 @@ class MainWindow(QMainWindow):
         lv.addWidget(self.placeholder)
         vsplit = QSplitter(Qt.Vertical)
         vsplit.addWidget(left)
-        vsplit.addWidget(self.details)
-        vsplit.setStretchFactor(0, 3)
-        vsplit.setStretchFactor(1, 2)
+        self.bottom_tabs = QTabWidget()
+        self.bottom_tabs.addTab(self._build_graph_panel(), "Loudness graph")
+        self.bottom_tabs.addTab(self.details, "Report && peak log")
+        vsplit.addWidget(self.bottom_tabs)
+        vsplit.setStretchFactor(0, 2)
+        vsplit.setStretchFactor(1, 3)
 
         hsplit = QSplitter(Qt.Horizontal)
         hsplit.addWidget(vsplit)
@@ -272,6 +281,104 @@ class MainWindow(QMainWindow):
         self.statusBar().addWidget(self.status_label, 1)
         self.statusBar().addPermanentWidget(self.progress)
         self._refresh_placeholder()
+
+    def _build_graph_panel(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(4, 4, 4, 4)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Programme:"))
+        self.graph_prog = QComboBox()
+        self.graph_prog.setMinimumContentsLength(14)
+        row.addWidget(self.graph_prog)
+        self.graph_stage = QComboBox()
+        self.graph_stage.addItem("Source", "source")
+        self.graph_stage.addItem("Output", "output")
+        row.addWidget(self.graph_stage)
+        hint = QLabel("Hover for values · wheel: zoom · drag: pan · double-click: whole file")
+        hint.setStyleSheet("color: palette(mid);")
+        row.addWidget(hint, 1)
+        self.graph_save = QPushButton("Save PNG…")
+        self.graph_save.clicked.connect(self.save_graph)
+        row.addWidget(self.graph_save)
+        v.addLayout(row)
+        self.graph = LoudnessGraph()
+        v.addWidget(self.graph, 1)
+        self.graph_prog.currentIndexChanged.connect(lambda *_: self._update_graph(keep_view=False))
+        self.graph_stage.currentIndexChanged.connect(lambda *_: self._update_graph(keep_view=False))
+        self._graph_entry: Optional[Entry] = None
+        return w
+
+    def _graph_selection(self):
+        e = self._graph_entry
+        if e is None or e.uid not in self.entries:
+            return None
+        key = self.graph_prog.currentData()
+        stage = self.graph_stage.currentData()
+        res = (e.job.after if stage == "output" else e.job.before).get(key)
+        prog = next((p for p in e.job.programs if p.key == key), None)
+        return e, prog, stage, res
+
+    def _update_graph(self, keep_view: bool = True) -> None:
+        sel = self._graph_selection()
+        if sel is None or sel[3] is None or sel[1] is None:
+            self.graph.set_data(None)
+            self.graph_save.setEnabled(False)
+            return
+        e, prog, stage, res = sel
+        s = self.settings()
+        title = f"{Path(e.job.path).name} – {prog.label} – {'output' if stage == 'output' else 'source'}"
+        if not res.is_silent:
+            title += f"   I {res.integrated:.1f} LUFS · LRA {res.lra:.1f} LU · TP {res.true_peak:.1f} dBTP"
+        else:
+            title += "   (silent)"
+        self.graph.set_data(GraphData(res, title, s.target_lufs, s.tolerance_lu, s.true_peak,
+                                      job_timecode(e.job), prog.channel_label), keep_view=keep_view)
+        self.graph_save.setEnabled(True)
+
+    def _refresh_graph_choices(self, e: Optional[Entry]) -> None:
+        """Fill the programme / stage pickers for entry *e* (keeping the choice when possible)."""
+        prev_key = self.graph_prog.currentData() if e is self._graph_entry else None
+        prev_stage = self.graph_stage.currentData()
+        self._graph_entry = e
+        for c in (self.graph_prog, self.graph_stage):
+            c.blockSignals(True)
+        self.graph_prog.clear()
+        if e is not None:
+            first_audible = None
+            for p in e.job.programs:
+                b = e.job.before.get(p.key)
+                silent = b is not None and b.is_silent
+                self.graph_prog.addItem(p.label + (" (silent)" if silent else ""), p.key)
+                if first_audible is None and b is not None and not silent:
+                    first_audible = p.key
+            want = prev_key if prev_key is not None else first_audible
+            idx = self.graph_prog.findData(want) if want is not None else 0
+            self.graph_prog.setCurrentIndex(max(0, idx))
+            has_out = bool(e.job.after)
+            self.graph_stage.model().item(1).setEnabled(has_out)
+            self.graph_stage.setCurrentIndex(1 if (has_out and prev_stage == "output") else 0)
+        for c in (self.graph_prog, self.graph_stage):
+            c.blockSignals(False)
+        self._update_graph(keep_view=prev_key is not None)
+
+    def save_graph(self):
+        sel = self._graph_selection()
+        if sel is None or sel[3] is None or self.graph.data is None:
+            return
+        e, prog, stage, _ = sel
+        name = f"{Path(e.job.path).stem}_{prog.label.replace('+', '-').replace(' ', '_')}_{stage}_loudness.png"
+        path, _ = QFileDialog.getSaveFileName(self, "Save loudness graph", str(Path(self.last_dir) / name),
+                                              "PNG image (*.png)")
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+        try:
+            render_png(self.graph.data, path)
+            self.statusBar().showMessage(f"Graph saved to {path}", 6000)
+        except OSError as ex:
+            QMessageBox.critical(self, APP_NAME, str(ex))
 
     def _build_settings_panel(self) -> QWidget:
         panel = QWidget()
@@ -416,6 +523,8 @@ class MainWindow(QMainWindow):
         d = Settings()
         self._loading = True
         self.target.setValue(float(q.value("target", d.target_lufs)))
+        if int(q.value("settings_version", 0) or 0) < 2:
+            q.remove("ceiling")  # adopt the new -3 dBTP default
         self.ceiling.setValue(float(q.value("ceiling", d.true_peak)))
         self.tolerance.setValue(float(q.value("tolerance", d.tolerance_lu)))
         self.attack.setValue(float(q.value("attack", d.attack_ms)))
@@ -448,6 +557,7 @@ class MainWindow(QMainWindow):
                      ("overwrite", s.overwrite), ("mode", s.mode), ("last_dir", self.last_dir)):
             q.setValue(k, v)
         q.setValue("geometry", self.saveGeometry())
+        q.setValue("settings_version", SETTINGS_VERSION)
         q.setValue("columns", self.tree.header().saveState())
 
     def _on_preset(self, idx: int) -> None:
@@ -632,20 +742,26 @@ class MainWindow(QMainWindow):
                 text += f" ({audible} with sound)"
             it.setText(COL_AUDIO, text)
         # children for files with several programmes (e.g. 4 stereo pairs of an 8-track MXF)
-        it.takeChildren()
+        # Reuse existing programme rows when the programmes are unchanged, so the selection survives
+        # re-rendering (e.g. when the target or ceiling is edited).
+        existing = [it.child(i) for i in range(it.childCount())]
+        reuse = len(progs) > 1 and [c.data(0, Qt.UserRole + 1) for c in existing] == [p.key for p in progs]
+        if not reuse:
+            it.takeChildren()
         rows: list[tuple[QTreeWidgetItem, int]] = []
         if len(progs) > 1:
-            for p in progs:
-                ch = QTreeWidgetItem(it)
+            for n, p in enumerate(progs):
+                ch = existing[n] if reuse else QTreeWidgetItem(it)
                 st = audio.get(p.sources[0].stream)
                 extra = f" [{st.language}]" if st and st.language and st.language != "und" else ""
                 extra += f" {st.title}" if st and st.title else ""
                 ch.setText(COL_FILE, f"{p.label}{extra}")
                 ch.setText(COL_AUDIO, p.describe(audio))
                 ch.setData(0, Qt.UserRole, e.uid)
+                ch.setData(0, Qt.UserRole + 1, p.key)
                 rows.append((ch, p.key))
             it.setExpanded(True)
-            for c in (COL_I, COL_LRA, COL_TP, COL_SP, COL_MM, COL_MS, COL_OI, COL_OTP):
+            for c in (COL_I, COL_LRA, COL_TP, COL_OVERS, COL_SP, COL_MM, COL_MS, COL_OI, COL_OTP):
                 it.setText(c, "")
         elif progs:
             rows.append((it, progs[0].key))
@@ -654,7 +770,7 @@ class MainWindow(QMainWindow):
             b = job.before.get(k)
             a = job.after.get(k)
             if b is not None and b.is_silent:
-                for c in (COL_I, COL_LRA, COL_TP, COL_SP, COL_MM, COL_MS, COL_OI, COL_OTP):
+                for c in (COL_I, COL_LRA, COL_TP, COL_OVERS, COL_SP, COL_MM, COL_MS, COL_OI, COL_OTP):
                     row.setText(c, "")
                 if row is not it:
                     row.setText(COL_STATUS, "Silent – ignored")
@@ -670,6 +786,13 @@ class MainWindow(QMainWindow):
             self._set_val(row, COL_I, b.integrated if b else None, "LUFS", s.loudness_ok(b) if b else None)
             self._set_val(row, COL_LRA, b.lra if b else None, "LU")
             self._set_val(row, COL_TP, b.true_peak if b else None, "dBTP", s.peak_ok(b) if b else None)
+            if b is not None:
+                n_over = len(peak_events(b, s.true_peak))
+                row.setText(COL_OVERS, str(n_over))
+                row.setTextAlignment(COL_OVERS, Qt.AlignRight | Qt.AlignVCenter)
+                row.setForeground(COL_OVERS, GOOD if n_over == 0 else BAD)
+            else:
+                row.setText(COL_OVERS, "")
             self._set_val(row, COL_SP, b.sample_peak if b else None, "dBFS")
             self._set_val(row, COL_MM, b.max_momentary if b else None, "LUFS")
             self._set_val(row, COL_MS, b.max_short_term if b else None, "LUFS")
@@ -774,9 +897,23 @@ class MainWindow(QMainWindow):
         sel = self._selected_entries()
         if not sel:
             self.details.clear()
+            self._refresh_graph_choices(None)
             return
         s = self.settings()
         self.details.setPlainText("\n\n".join(text_report(e.job, s) for e in sel))
+        # graph: the selected programme row, else the first selected file
+        cur = self.tree.currentItem()
+        entry = self.entries.get(cur.data(0, Qt.UserRole)) if cur is not None else None
+        entry = entry if entry in sel else sel[0]
+        if entry is not self._graph_entry or self.graph_prog.count() != len(entry.job.programs) \
+                or (entry.job.after and not self.graph_stage.model().item(1).isEnabled()):
+            self._refresh_graph_choices(entry)
+        else:
+            self._update_graph()
+        if cur is not None and cur.parent() is not None:  # a programme row: show that programme
+            idx = self.graph_prog.findData(cur.data(0, Qt.UserRole + 1))
+            if idx >= 0 and idx != self.graph_prog.currentIndex():
+                self.graph_prog.setCurrentIndex(idx)
 
     # ---- actions
     def remove_selected(self):
@@ -796,6 +933,7 @@ class MainWindow(QMainWindow):
         self.tree.clear()
         self.entries.clear()
         self.details.clear()
+        self._refresh_graph_choices(None)
         self._refresh_placeholder()
         self._update_actions()
 
@@ -828,12 +966,21 @@ class MainWindow(QMainWindow):
             return
         path, flt = QFileDialog.getSaveFileName(
             self, "Save loudness report", str(Path(self.last_dir) / "loudness-report.txt"),
-            "Text report (*.txt);;CSV spreadsheet (*.csv);;JSON (*.json)")
+            "Text report incl. peak log (*.txt);;CSV summary (*.csv);;JSON, everything (*.json);;"
+            "Peak log – passages over the ceiling (*.csv);;Loudness log – every 100 ms (*.csv)")
         if not path:
             return
         if not Path(path).suffix:
-            path += ".csv" if "CSV" in flt else ".json" if "JSON" in flt else ".txt"
+            path += ".csv" if "CSV" in flt or "log –" in flt else ".json" if "JSON" in flt else ".txt"
         try:
+            if flt.startswith("Peak log"):
+                n = write_peak_log(jobs, self.settings(), path)
+                self.statusBar().showMessage(f"Peak log ({n} passages) saved to {path}", 6000)
+                return
+            if flt.startswith("Loudness log"):
+                n = write_loudness_log(jobs, path)
+                self.statusBar().showMessage(f"Loudness log ({n} rows) saved to {path}", 6000)
+                return
             write_report(jobs, self.settings(), path)
             self.statusBar().showMessage(f"Report saved to {path}", 6000)
         except OSError as ex:

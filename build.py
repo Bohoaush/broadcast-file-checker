@@ -36,6 +36,38 @@ def version() -> str:
     return re.search(r'__version__ = "([^"]+)"', text).group(1)
 
 
+# Libraries the Qt X11 (xcb) platform plugin needs that desktops often lack (e.g. libxcb-cursor0
+# is missing on Linux Mint / Ubuntu by default; Debian splits every xcb extension into its own
+# package). Nuitka treats them as system libraries and does not bundle them. They are protocol
+# libraries depending only on the core libxcb.so.1, which every X11/XWayland desktop has and which
+# stays the system's - as do libX11 and the OpenGL/EGL stack.
+XCB_BUNDLE = re.compile(r"^lib(xcb-[a-z0-9-]+|xkbcommon(-x11)?)\.so\.\d+$")
+
+
+def bundle_xcb_libs(out_dir: Path) -> bool:
+    plugin = next(out_dir.rglob("libqxcb.so"), None)
+    if plugin is None:
+        print("ERROR: Qt xcb platform plugin not found in the build", file=sys.stderr)
+        return False
+    deps: dict[str, str] = {}
+    for lib in (plugin, out_dir / "libQt6XcbQpa.so.6"):
+        res = subprocess.run(["ldd", str(lib)], capture_output=True, text=True,
+                             env={**os.environ, "LD_LIBRARY_PATH": str(out_dir)})
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] == "=>" and XCB_BUNDLE.match(parts[0]):
+                deps[parts[0]] = parts[2]
+    missing = sorted(n for n, p in deps.items() if p == "not")
+    if missing:
+        print(f"ERROR: install these libraries on the build machine first: {missing}", file=sys.stderr)
+        return False
+    for name, path in sorted(deps.items()):
+        if not (out_dir / name).exists():
+            shutil.copy2(os.path.realpath(path), out_dir / name)
+            print(f"bundled {name}")
+    return True
+
+
 def main() -> int:
     ver = version()
     subprocess.run([sys.executable, str(ROOT / "tools" / "fetch_ffmpeg.py"), PLAT], check=True)
@@ -93,6 +125,8 @@ def main() -> int:
     if not IS_WIN:
         shutil.copy2(ROOT / "packaging" / "install-linux.sh", out_dir / "install-linux.sh")
         (out_dir / "install-linux.sh").chmod(0o755)
+        if not bundle_xcb_libs(out_dir):
+            return 1
 
     leftovers = [p for p in out_dir.rglob("*") if p.suffix in (".py", ".pyc") and "loudnessoffline" in p.as_posix()]
     if leftovers:

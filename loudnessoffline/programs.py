@@ -47,6 +47,16 @@ class Program:
     def is_mono(self) -> bool:
         return self.channels == 1
 
+    def channel_label(self, i: int) -> str:
+        """Human name of channel *i* of this programme (the source track or channel)."""
+        if len(self.sources) > 1:
+            src = self.sources[min(i, len(self.sources) - 1)]
+            return f"A{src.stream + 1}"
+        src = self.sources[0]
+        if src.channels is not None and i < len(src.channels):
+            return f"A{src.stream + 1} ch{src.channels[i] + 1}"
+        return f"ch{i + 1}" if self.channels > 1 else f"A{src.stream + 1}"
+
     def describe(self, audio: dict[int, StreamInfo]) -> str:
         first = audio.get(self.sources[0].stream)
         codec = first.codec_name if first else ""

@@ -82,7 +82,16 @@ class MediaInfo:
     start_time: Optional[float] = None
     bit_rate: int = 0
     size: int = 0
+    timecode: str = ""  # start timecode (e.g. "10:00:00:00"), if the file carries one
     streams: list[StreamInfo] = field(default_factory=list)
+
+    @property
+    def frame_rate(self) -> str:
+        """Frame rate of the main video stream ("25/1"), used for timecode."""
+        for s in self.video_streams:
+            if not s.disposition.get("attached_pic") and s.frame_rate and s.frame_rate != "0/0":
+                return s.frame_rate
+        return ""
 
     @property
     def audio_streams(self) -> list[StreamInfo]:
@@ -134,6 +143,7 @@ def _probe_ffprobe(fp: str, path: str) -> MediaInfo:
         raise FFmpegError(f"cannot read {path}:\n{res.stderr.strip()}")
     data = json.loads(res.stdout or "{}")
     fmt = data.get("format", {})
+    fmt_tags = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
     info = MediaInfo(
         path=path,
         format_name=fmt.get("format_name", ""),
@@ -142,11 +152,14 @@ def _probe_ffprobe(fp: str, path: str) -> MediaInfo:
         start_time=_f(fmt.get("start_time")),
         bit_rate=_i(fmt.get("bit_rate")),
         size=_i(fmt.get("size")),
+        timecode=fmt_tags.get("timecode", ""),
     )
     counters: dict[str, int] = {}
     for s in data.get("streams", []):
         ctype = s.get("codec_type", "data")
         tags = {k.lower(): v for k, v in (s.get("tags") or {}).items()}
+        if not info.timecode and tags.get("timecode"):
+            info.timecode = tags["timecode"]
         st = StreamInfo(
             index=_i(s.get("index")),
             codec_type=ctype,
@@ -206,6 +219,9 @@ def _probe_ffmpeg(path: str) -> MediaInfo:
             info.duration = int(h) * 3600 + int(mi) * 60 + float(s)
             info.start_time = float(start)
             info.bit_rate = int(br) * 1000 if br.isdigit() else 0
+        tcm = re.match(r"\s+timecode\s*: (\d\d:\d\d:\d\d[:;.]\d\d)", line)
+        if tcm and not info.timecode:
+            info.timecode = tcm.group(1)
         m = _STREAM_RE.match(line)
         if not m:
             continue
