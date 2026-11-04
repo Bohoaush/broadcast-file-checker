@@ -67,12 +67,12 @@ jobs:
           $png = Get-ChildItem out\graphs\*.png
           if ($png.Count -lt 2) { throw "graphs missing" }
           $png | ForEach-Object { "{0}  {1} bytes" -f $_.Name, $_.Length }
+          Get-Content out\report.json
       - name: Upload graphs rendered on Windows (to check fonts/text by eye)
         uses: actions/upload-artifact@v4
         with:
           name: windows-smoke-test-graphs
           path: out/graphs/*.png
-          Get-Content out\report.json
       - name: GUI starts
         shell: pwsh
         run: |
