@@ -9,8 +9,20 @@ conformed loudness and true-peak levels.
 ## Features
 
 - Import audio and video files: drag & drop, files or whole folders (WAV/BWF, FLAC, MP3, AAC/M4A,
-  Opus, Ogg, AC-3/E-AC-3, MP4/MOV, MKV, MXF, MPEG-TS, AVI, …). Every audio stream in a file is
-  measured separately.
+  Opus, Ogg, AC-3/E-AC-3, MP4/MOV, MKV, MXF, MPEG-TS, AVI, …).
+- **Audio programmes / track pairs**: audio is measured per *programme*, not per track:
+  - Consecutive **mono tracks are paired** into stereo programmes (A1+A2, A3+A4, …). This is the
+    layout of broadcast **XDCAM / MXF** files with 8 mono tracks. Mono tracks with different
+    language tags are not paired.
+  - Multichannel streams without a speaker layout (e.g. an 8-channel AES3 stream) are split into
+    channel pairs.
+  - **Silent programmes are ignored** for conformance, so an XDCAM file whose tracks 1+2 are on
+    target and whose tracks 3–8 are empty conforms. A file with no audible programme does not.
+  - When exporting, each pair is processed as one linked stereo signal (same gain, linked
+    limiter). Then it is split back into the original tracks, and untouched tracks stay bit-identical.
+  - The *Audio tracks* setting also offers "Stereo pairs (all channels)", which splits even 5.1
+    and other surround streams into pairs, and "Each stream separately", which treats every stream
+    as one programme.
 - Measures, per audio stream:
   - integrated loudness (LUFS) and its gate threshold
   - loudness range (LRA)
@@ -56,7 +68,8 @@ The same executable runs in command-line mode with `--cli`:
 
 ```
 LoudnessOffline --cli FILES... [-e] [-m both|loudness|limit] [-t -23] [-p -1]
-                [-o OUTDIR] [-s _r128] [-y] [--no-clip] [--dual-mono] [-r report.json]
+                [-o OUTDIR] [-s _r128] [-y] [--no-clip] [--dual-mono]
+                [--pairing auto|pairs|streams] [-r report.json]
 ```
 
 Without `-e` it only measures. The exit code is 0 when everything conforms, 3 when something
@@ -72,20 +85,30 @@ compiled to a native executable, so **no source code (.py/.pyc) ships** in the p
 script checks for this. The package is a folder holding the executable, the Qt runtime and a
 bundled FFmpeg, so users don't need to install anything.
 
-Build locally (on the target OS; Nuitka doesn't cross-compile):
+**Build both platforms locally (Docker), the same way GitHub Actions does:**
 
 ```bash
-python -m venv .venv
-.venv/bin/pip install -r requirements-build.txt     # Windows: .venv\Scripts\pip ...
-.venv/bin/python build.py
+tools/docker-build.sh            # Linux + Windows
+tools/docker-build.sh linux      # or just one of them
 ```
 
-This produces `dist/LoudnessOffline/` and `dist/LoudnessOffline-<version>-<os>-x64.(tar.gz|zip)`.
-Windows needs a C compiler: Visual Studio Build Tools, or Nuitka downloads MinGW automatically.
-On Linux, run `install-linux.sh` from the unpacked folder to add a menu entry.
+This produces `dist/LoudnessOffline-<version>-linux-x64.tar.gz` and `dist/LoudnessOffline-<version>-windows-x64.zip`.
+CI runs the same Docker images and scripts (`docker/`), so the local builds match the CI artifacts:
 
-For the most compatible Linux binary, build on an old distribution (CI uses Ubuntu 22.04),
-because the result needs a glibc at least as new as the build machine's.
+- **Linux** is built in Ubuntu 22.04 (glibc 2.35), so it runs on older distributions too.
+  The test suite runs before the build.
+- **Windows** is built under Wine, with the official Windows CPython 3.12.10 and Nuitka's MinGW64 compiler.
+  Nuitka can't cross-compile, so the Windows toolchain itself runs in Wine. Afterwards the `.exe` is
+  smoke-tested under Wine: it measures and exports a test file. Wine can't start the Qt GUI,
+  because it lacks a colour-management API that Qt uses, so CI also starts the GUI on a real Windows machine.
+  The build image contains a stub of the Windows system ICU library, which Wine lacks
+  (see `docker/make_icu_stub.py`). It is used only while compiling and never ships;
+  on Windows the app uses the system's ICU.
+
+The first run builds the Docker images, which takes about 10 minutes; later builds take a few minutes.
+
+Without Docker you can build natively for the current OS (`pip install -r requirements-build.txt`,
+then `python build.py`). The result then depends on that machine's OS and compiler.
 
 ### Running from source
 

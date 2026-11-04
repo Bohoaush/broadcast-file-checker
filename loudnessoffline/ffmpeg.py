@@ -177,3 +177,21 @@ def has_encoder(name: str) -> bool:
         if len(parts) >= 2 and parts[1] == name:
             return True
     return False
+
+
+def channel_layouts() -> dict[str, list[str]]:
+    """Standard channel layouts known to ffmpeg: name -> ordered channel names."""
+    key = "layouts"
+    if key not in _cache:
+        res = run_capture([ffmpeg_path(), "-hide_banner", "-layouts"])
+        _cache[key] = res.stdout
+    layouts: dict[str, list[str]] = {}
+    in_std = False
+    for line in _cache[key].splitlines():
+        if line.startswith("Standard channel layouts"):
+            in_std = True
+            continue
+        parts = line.split()
+        if in_std and len(parts) == 2 and parts[0] != "NAME":
+            layouts[parts[0]] = parts[1].split("+")
+    return layouts

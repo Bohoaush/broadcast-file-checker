@@ -7,3 +7,4 @@ vendor/
 build.log
 .pytest_cache/
 nuitka-crash-report.xml
+.cache/

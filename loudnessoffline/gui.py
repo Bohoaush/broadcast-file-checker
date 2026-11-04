@@ -24,6 +24,7 @@ from .ffmpeg import Cancelled, FFmpegError, ffmpeg_path
 from .processing import (
     MODE_BOTH, MODE_LIMIT, MODE_LOUDNESS, MODES, FileJob, Settings, analyze, export, fmt_db,
 )
+from .programs import PAIRING_AUTO, PAIRINGS
 from .report import fmt_duration, text_report, write_report
 
 APP_NAME = "LoudnessOffline"
@@ -309,6 +310,16 @@ class MainWindow(QMainWindow):
         self.dual_mono = QCheckBox("Measure mono as dual-mono (+3 dB)")
         self.dual_mono.setToolTip("Treat a mono signal as if it were played on both stereo speakers (EBU Tech 3343).")
         f.addRow(self.dual_mono)
+        self.pairing = QComboBox()
+        for key, label in PAIRINGS.items():
+            self.pairing.addItem(label, key)
+        self.pairing.setToolTip(
+            "How audio tracks are grouped into programmes that are measured and processed together.\n"
+            "Automatic: consecutive mono tracks become stereo pairs (A1+A2, A3+A4 …, as in XDCAM/broadcast MXF),\n"
+            "and multichannel streams without a speaker layout (AES 8-channel) are split into channel pairs.\n"
+            "Silent programmes (e.g. unused tracks 3–8) are ignored when judging conformance.")
+        f.addRow("Audio tracks:", self.pairing)
+        self.pairing.currentIndexChanged.connect(self._on_target_changed)
         for w in (self.target, self.ceiling, self.tolerance):
             w.valueChanged.connect(self._on_target_changed)
         self.dual_mono.toggled.connect(self._on_target_changed)
@@ -394,6 +405,7 @@ class MainWindow(QMainWindow):
             release_ms=self.release.value(),
             clip=self.clip.isChecked(),
             dual_mono=self.dual_mono.isChecked(),
+            pairing=self.pairing.currentData() or PAIRING_AUTO,
             output_dir=self.out_dir.text().strip(),
             suffix=self.suffix.text(),
             overwrite=self.overwrite.isChecked(),
@@ -410,6 +422,8 @@ class MainWindow(QMainWindow):
         self.release.setValue(float(q.value("release", d.release_ms)))
         self.clip.setChecked(q.value("clip", d.clip) in (True, "true", "1"))
         self.dual_mono.setChecked(q.value("dual_mono", d.dual_mono) in (True, "true", "1"))
+        idx = self.pairing.findData(str(q.value("pairing", d.pairing)))
+        self.pairing.setCurrentIndex(max(0, idx))
         self.out_dir.setText(str(q.value("out_dir", "")))
         self.suffix.setText(str(q.value("suffix", d.suffix)))
         self.overwrite.setChecked(q.value("overwrite", False) in (True, "true", "1"))
@@ -430,7 +444,7 @@ class MainWindow(QMainWindow):
         q = self.qs
         for k, v in (("target", s.target_lufs), ("ceiling", s.true_peak), ("tolerance", s.tolerance_lu),
                      ("attack", s.attack_ms), ("release", s.release_ms), ("clip", s.clip),
-                     ("dual_mono", s.dual_mono), ("out_dir", s.output_dir), ("suffix", s.suffix),
+                     ("dual_mono", s.dual_mono), ("pairing", s.pairing), ("out_dir", s.output_dir), ("suffix", s.suffix),
                      ("overwrite", s.overwrite), ("mode", s.mode), ("last_dir", self.last_dir)):
             q.setValue(k, v)
         q.setValue("geometry", self.saveGeometry())
@@ -478,7 +492,7 @@ class MainWindow(QMainWindow):
                           else "Hard-clip at 0 dBFS when gain overloads")
 
     def _analysis_key(self) -> tuple:
-        return (self.dual_mono.isChecked(),)
+        return (self.dual_mono.isChecked(), self.pairing.currentData())
 
     def _choose_out_dir(self):
         d = QFileDialog.getExistingDirectory(self, "Output folder", self.out_dir.text() or self.last_dir)
@@ -607,29 +621,52 @@ class MainWindow(QMainWindow):
         job = e.job
         info = job.info
         it.setText(COL_DUR, fmt_duration(info.duration) if info else "")
-        audio = info.audio_streams if info else []
-        if audio:
-            a0 = audio[0]
-            it.setText(COL_AUDIO, a0.describe() if len(audio) == 1 else f"{len(audio)} audio streams")
-        # children for multi-stream files
+        audio = {st.type_index: st for st in info.audio_streams} if info else {}
+        progs = job.programs
+        if len(progs) == 1:
+            it.setText(COL_AUDIO, progs[0].describe(audio))
+        elif progs:
+            audible = sum(1 for p in progs if p.key in job.before and not job.before[p.key].is_silent)
+            text = f"{len(progs)} programmes"
+            if job.before:
+                text += f" ({audible} with sound)"
+            it.setText(COL_AUDIO, text)
+        # children for files with several programmes (e.g. 4 stereo pairs of an 8-track MXF)
         it.takeChildren()
         rows: list[tuple[QTreeWidgetItem, int]] = []
-        if len(audio) > 1:
-            for st in audio:
+        if len(progs) > 1:
+            for p in progs:
                 ch = QTreeWidgetItem(it)
-                ch.setText(COL_FILE, f"Audio #{st.type_index}" + (f" [{st.language}]" if st.language and st.language != "und" else "")
-                           + (f" {st.title}" if st.title else ""))
-                ch.setText(COL_AUDIO, st.describe())
+                st = audio.get(p.sources[0].stream)
+                extra = f" [{st.language}]" if st and st.language and st.language != "und" else ""
+                extra += f" {st.title}" if st and st.title else ""
+                ch.setText(COL_FILE, f"{p.label}{extra}")
+                ch.setText(COL_AUDIO, p.describe(audio))
                 ch.setData(0, Qt.UserRole, e.uid)
-                rows.append((ch, st.type_index))
+                rows.append((ch, p.key))
             it.setExpanded(True)
             for c in (COL_I, COL_LRA, COL_TP, COL_SP, COL_MM, COL_MS, COL_OI, COL_OTP):
                 it.setText(c, "")
-        elif audio:
-            rows.append((it, audio[0].type_index))
+        elif progs:
+            rows.append((it, progs[0].key))
+        muted = self.tree.palette().placeholderText().color()
         for row, k in rows:
             b = job.before.get(k)
             a = job.after.get(k)
+            if b is not None and b.is_silent:
+                for c in (COL_I, COL_LRA, COL_TP, COL_SP, COL_MM, COL_MS, COL_OI, COL_OTP):
+                    row.setText(c, "")
+                if row is not it:
+                    row.setText(COL_STATUS, "Silent – ignored")
+                    row.setForeground(COL_STATUS, muted)
+                    for c in range(len(HEADERS)):
+                        row.setForeground(c, muted)
+                continue
+            if row is not it and b is not None:
+                r = a if a is not None else b
+                okp = s.goals_met(r) if a is not None else s.conforms(r)
+                row.setText(COL_STATUS, "OK" if okp else ("Off target" if a is None else "Check"))
+                row.setForeground(COL_STATUS, GOOD if okp else WARN)
             self._set_val(row, COL_I, b.integrated if b else None, "LUFS", s.loudness_ok(b) if b else None)
             self._set_val(row, COL_LRA, b.lra if b else None, "LU")
             self._set_val(row, COL_TP, b.true_peak if b else None, "dBTP", s.peak_ok(b) if b else None)
@@ -647,12 +684,15 @@ class MainWindow(QMainWindow):
         elif e.state in ("ready", "exported"):
             results = job.after if e.state == "exported" else job.before
             if e.state == "exported":
-                ok = all(s.goals_met(r) for r in results.values()) if results else False
-                full = all(s.conforms(r) for r in results.values()) if results else False
+                ok = s.file_goals_met(results)
+                full = s.file_conforms(results)
                 text = ("Exported ✓" if full else "Exported ✓ (mode goal met)") if ok else "Exported – check notes"
             else:
-                ok = all(s.conforms(r) for r in results.values()) if results else False
-                text = "Conforms" if ok else "Does not conform"
+                ok = s.file_conforms(results)
+                if results and all(r.is_silent for r in results.values()):
+                    text = "Silent – no programme"
+                else:
+                    text = "Conforms" if ok else "Does not conform"
             if e.status == "Cancelled":
                 text += " (export cancelled)"
             it.setText(COL_STATUS, text)
@@ -686,7 +726,7 @@ class MainWindow(QMainWindow):
             self.progress.hide()
             n = len(self.entries)
             conf = sum(1 for e in self.entries.values() if e.state in ("ready", "exported")
-                       and all(self.settings().conforms(r) for r in (e.job.after or e.job.before).values()))
+                       and self.settings().file_conforms(e.job.after or e.job.before))
             err = sum(1 for e in self.entries.values() if e.state == "error")
             self.status_label.setText(f"{n} file{'s' if n != 1 else ''} · {conf} conform" + (f" · {err} error(s)" if err else ""))
             return

@@ -9,9 +9,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from .analysis import LoudnessResult, measure
+from .analysis import LoudnessResult, measure_graph
 from .ffmpeg import FFmpegError, has_encoder, run_ffmpeg
 from .probe import MediaInfo, StreamInfo, probe
+from .programs import PAIRING_AUTO, Program, build_programs, input_graph, output_graph
 
 MODE_BOTH = "both"
 MODE_LOUDNESS = "loudness"
@@ -48,6 +49,7 @@ class Settings:
     release_ms: float = 100.0
     clip: bool = True  # hard-clip whatever the limiter lets through
     dual_mono: bool = False  # measure mono files as dual mono (+3 dB)
+    pairing: str = PAIRING_AUTO  # how audio tracks are grouped into programmes (see programs.py)
     output_dir: str = ""  # empty = next to the source file
     suffix: str = "_r128"
     overwrite: bool = False
@@ -69,6 +71,17 @@ class Settings:
     def conforms(self, r: LoudnessResult) -> bool:
         """Full compliance: loudness on target and true peak under the ceiling."""
         return self.loudness_ok(r) and self.peak_ok(r)
+
+    def file_conforms(self, results: dict[int, LoudnessResult]) -> bool:
+        """A file conforms when every audible programme conforms. Silent programmes
+        (e.g. unused tracks 3-8 of a broadcast MXF) are ignored, but at least one
+        programme must carry sound."""
+        audible = [r for r in results.values() if not r.is_silent]
+        return bool(audible) and all(self.conforms(r) for r in audible)
+
+    def file_goals_met(self, results: dict[int, LoudnessResult]) -> bool:
+        audible = [r for r in results.values() if not r.is_silent]
+        return bool(audible) and all(self.goals_met(r) for r in audible)
 
     def goals_met(self, r: LoudnessResult) -> bool:
         """Did processing in the selected mode achieve what that mode aims for?"""
@@ -104,6 +117,7 @@ class StreamPlan:
 class FileJob:
     path: str
     info: Optional[MediaInfo] = None
+    programs: list[Program] = field(default_factory=list)  # results/plans are keyed by Program.key
     before: dict[int, LoudnessResult] = field(default_factory=dict)
     output_path: str = ""
     after: dict[int, LoudnessResult] = field(default_factory=dict)
@@ -126,21 +140,33 @@ def analyze(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = N
     audio = job.info.audio_streams
     if not audio:
         raise FFmpegError("the file contains no audio stream")
+    job.programs = build_programs(audio, settings.pairing)
     if progress:
         progress(0.0, "Measuring")
-    job.before = measure(
-        job.path,
-        [s.type_index for s in audio],
-        duration=job.info.duration,
-        dual_mono_streams=_dual_mono(audio, settings),
-        on_progress=(lambda f: progress(f, "Measuring")) if progress else None,
-        cancel=cancel,
-    )
+    job.before = measure_programs(
+        job, settings, {},
+        on_progress=(lambda f: progress(f, "Measuring")) if progress else None, cancel=cancel)
     return job
 
 
-def _dual_mono(audio: list[StreamInfo], settings: Settings) -> list[int]:
-    return [s.type_index for s in audio if settings.dual_mono and s.channels == 1]
+def measure_programs(job: FileJob, settings: Settings, chains: dict[int, str], path: Optional[str] = None,
+                     only: Optional[list[int]] = None, on_progress=None, cancel=None) -> dict[int, LoudnessResult]:
+    """Measure programmes of *path* (default: the source), optionally through processing chains."""
+    assert job.info is not None
+    audio = {s.type_index: s for s in job.info.audio_streams}
+    progs = [p for p in job.programs if only is None or p.key in only]
+    frags, labels = input_graph(progs, audio)
+    outputs = {p.key: (labels[p.key], chains.get(p.key, "")) for p in progs}
+    dual = [p.key for p in progs if settings.dual_mono and p.is_mono]
+    return measure_graph(path or job.path, frags, outputs, duration=job.info.duration, dual_mono=dual,
+                         on_progress=on_progress, cancel=cancel)
+
+
+def program_label(job: FileJob, key: int) -> str:
+    for p in job.programs:
+        if p.key == key:
+            return p.label
+    return f"#{key}"
 
 
 def oversample_factor(sample_rate: int) -> int:
@@ -153,13 +179,13 @@ def oversample_factor(sample_rate: int) -> int:
     return 1
 
 
-def build_chain(stream: StreamInfo, plan: StreamPlan, settings: Settings) -> str:
-    """ffmpeg audio filter chain implementing a stream plan ('' = nothing to do)."""
+def build_chain(sample_rate: int, plan: StreamPlan, settings: Settings) -> str:
+    """ffmpeg audio filter chain implementing a programme plan ('' = nothing to do)."""
     f: list[str] = []
     if abs(plan.gain_db) >= 0.005:
         f.append(f"volume={plan.gain_db:.4f}dB:precision=double")
     if plan.limiter:
-        sr = stream.sample_rate or 48000
+        sr = sample_rate or 48000
         os_factor = oversample_factor(sr)
         # True peak is approximated by limiting (and clipping) the oversampled signal.
         if os_factor > 1:
@@ -183,7 +209,7 @@ def initial_plan(before: LoudnessResult, settings: Settings) -> tuple[StreamPlan
     plan = StreamPlan(ceiling_db=settings.true_peak)
     if settings.uses_loudness:
         if before.is_silent:
-            notes.append("stream is silent - loudness cannot be normalised")
+            notes.append("silent - left unchanged and ignored for conformance")
         else:
             plan.gain_db = settings.target_lufs - before.integrated
     predicted_peak = before.true_peak + plan.gain_db
@@ -251,16 +277,36 @@ def _disposition(st: StreamInfo) -> str:
 def _export_once(job: FileJob, settings: Settings, out_path: str, on_time, cancel) -> None:
     assert job.info is not None
     info = job.info
+    audio = {s.type_index: s for s in info.audio_streams}
     tmp = str(Path(out_path).with_name(f".{Path(out_path).stem}.partial{Path(out_path).suffix}"))
+    chains = {p.key: build_chain(p.sample_rate, job.plans[p.key], settings) for p in job.programs}
+    # Streams that change, closed over programmes: a programme spanning several streams
+    # (a mono pair) or a stream feeding several programmes (channel pairs) is rebuilt as a whole.
+    touched = {k for p in job.programs if chains[p.key] for k in p.streams}
+    progs: list[Program] = []
+    while touched:
+        progs = [p for p in job.programs if any(k in touched for k in p.streams)]
+        grown = touched | {k for p in progs for k in p.streams}
+        if grown == touched:
+            break
+        touched = grown
     graph: list[str] = []
+    stream_out: dict[int, str] = {}
+    if progs:
+        frags, labels = input_graph(progs, audio, tag="i")
+        graph += frags
+        processed: dict[int, str] = {}
+        for p in progs:
+            new = f"[q{p.key}]"
+            graph.append(f"{labels[p.key]}{chains[p.key] or 'anull'}{new}")
+            processed[p.key] = new
+        frags, stream_out = output_graph(progs, processed, audio)
+        graph += frags
     maps: list[str] = []
     codec_args: list[str] = []
     for o, st in enumerate(info.streams):
-        plan = job.plans.get(st.type_index) if st.codec_type == "audio" else None
-        chain = build_chain(st, plan, settings) if plan else ""
-        if chain:
-            graph.append(f"[0:a:{st.type_index}]{chain}[p{st.type_index}]")
-            maps += ["-map", f"[p{st.type_index}]"]
+        if st.codec_type == "audio" and st.type_index in stream_out:
+            maps += ["-map", stream_out[st.type_index]]
             codec_args += _encoder_args(o, st)
             codec_args += [f"-map_metadata:s:{o}", f"0:s:{st.index}", f"-disposition:{o}", _disposition(st)]
         else:
@@ -291,14 +337,17 @@ def export(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = No
         analyze(job, settings, progress, cancel)
     assert job.info is not None
     info = job.info
-    audio = info.audio_streams
+    if not job.programs:
+        job.programs = build_programs(info.audio_streams, settings.pairing)
+    keys = [p.key for p in job.programs]
+    rates = {p.key: p.sample_rate for p in job.programs}
     dur = info.duration or 0.0
     job.notes = []
     job.plans = {}
-    for st in audio:
-        plan, notes = initial_plan(job.before[st.type_index], settings)
-        job.plans[st.type_index] = plan
-        job.notes += [f"audio #{st.type_index}: {n}" for n in notes]
+    for k in keys:
+        plan, notes = initial_plan(job.before[k], settings)
+        job.plans[k] = plan
+        job.notes += [f"{program_label(job, k)}: {n}" for n in notes]
 
     def report(frac: float, text: str) -> None:
         if progress:
@@ -311,9 +360,9 @@ def export(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = No
             todo = {k: p for k, p in job.plans.items() if p.limiter}
             if not todo:
                 break
-            chains = {k: build_chain(audio_by_index(audio, k), p, settings) for k, p in todo.items()}
-            res = measure(
-                info.path, chains, duration=dur, dual_mono_streams=_dual_mono(audio, settings),
+            chains = {k: build_chain(rates[k], p, settings) for k, p in todo.items()}
+            res = measure_programs(
+                job, settings, chains, only=list(todo),
                 on_progress=lambda f, it=it: report(
                     CALIBRATION_SHARE * (it + f) / CALIBRATION_PASSES, f"Calibrating limiter (pass {it + 1})"),
                 cancel=cancel,
@@ -330,7 +379,7 @@ def export(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = No
     job.output_path = out_path
     base = CALIBRATION_SHARE if any(p.limiter for p in job.plans.values()) else 0.0
     span = (1.0 - base) / (max_passes + 1)  # +1 for a possible "restore best pass" export
-    history: dict[int, list[tuple[float, float, float]]] = {st.type_index: [] for st in audio}
+    history: dict[int, list[tuple[float, float, float]]] = {k: [] for k in keys}
     best: Optional[tuple[float, dict[int, StreamPlan], dict[int, LoudnessResult]]] = None
     precision = min(0.1, settings.tolerance_lu)
 
@@ -342,9 +391,8 @@ def export(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = No
                 report(lo + span * 0.6 * min(1.0, t / dur), f"{label} (pass {p + 1})")
 
         _export_once(job, settings, out_path, on_time, cancel)
-        job.after = measure(
-            out_path, [s.type_index for s in audio], duration=dur,
-            dual_mono_streams=_dual_mono(audio, settings),
+        job.after = measure_programs(
+            job, settings, {}, path=out_path,
             on_progress=lambda f: report(lo + span * (0.6 + 0.4 * f), f"Verifying (pass {p + 1})"),
             cancel=cancel,
         )
@@ -360,8 +408,7 @@ def export(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = No
         if p == max_passes - 1:
             break
         retry = False
-        for st in audio:
-            k = st.type_index
+        for k in keys:
             plan, r = job.plans[k], job.after[k]
             history[k].append((plan.gain_db, plan.ceiling_db, r.integrated))
             if _correct(plan, r, settings, precision, _slope(history[k])):
@@ -373,14 +420,14 @@ def export(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = No
         job.plans = best[1]
         job.passes += 1
         run_pass(max_passes, "Restoring best pass")
-    for st in audio:
-        a = job.after.get(st.type_index)
-        if a is None:
+    for k in keys:
+        a = job.after.get(k)
+        if a is None or a.is_silent:
             continue
         if settings.uses_limiter and not settings.peak_ok(a):
-            job.notes.append(f"audio #{st.type_index}: true peak {a.true_peak:.1f} dBTP still above ceiling")
+            job.notes.append(f"{program_label(job, k)}: true peak {a.true_peak:.1f} dBTP still above ceiling")
         if settings.uses_loudness and not settings.loudness_ok(a):
-            job.notes.append(f"audio #{st.type_index}: loudness {a.integrated:.1f} LUFS outside tolerance")
+            job.notes.append(f"{program_label(job, k)}: loudness {a.integrated:.1f} LUFS outside tolerance")
     report(1.0, "Done")
     return job
 
@@ -430,13 +477,6 @@ def _correct(plan: StreamPlan, r: LoudnessResult, settings: Settings, loudness_p
             plan.gain_db += err / slope
             changed = True
     return changed
-
-
-def audio_by_index(audio: list[StreamInfo], k: int) -> StreamInfo:
-    for s in audio:
-        if s.type_index == k:
-            return s
-    raise KeyError(k)
 
 
 def fmt_db(v: float, unit: str = "") -> str:

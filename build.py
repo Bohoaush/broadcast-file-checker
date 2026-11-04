@@ -6,10 +6,13 @@
 Nuitka compiles the Python sources to C and then to machine code, so the
 distribution contains no .py/.pyc source files. Result:
 
-    dist/LoudnessOffline/                 the application folder
+    dist/<os>/LoudnessOffline/            the application folder
         LoudnessOffline[.exe]             start this
         ffmpeg/bin, ffmpeg/lib            bundled LGPL FFmpeg
     dist/LoudnessOffline-<ver>-<os>-x64.zip|.tar.gz
+
+The official builds are made in Docker (tools/docker-build.sh, also used by GitHub Actions):
+Linux in Ubuntu 22.04, Windows under Wine with the Windows CPython and MinGW64.
 """
 from __future__ import annotations
 
@@ -36,10 +39,10 @@ def version() -> str:
 def main() -> int:
     ver = version()
     subprocess.run([sys.executable, str(ROOT / "tools" / "fetch_ffmpeg.py"), PLAT], check=True)
-    build_dir = ROOT / "build"
+    build_dir = ROOT / "build" / PLAT
     dist = ROOT / "dist"
     shutil.rmtree(build_dir, ignore_errors=True)
-    out_dir = dist / APP
+    out_dir = dist / PLAT / APP
     shutil.rmtree(out_dir, ignore_errors=True)
 
     cmd = [
@@ -64,6 +67,10 @@ def main() -> int:
     ]
     if IS_WIN:
         cmd += [
+            # MinGW64 (downloaded by Nuitka) - the same compiler locally under Wine and in CI.
+            "--mingw64",
+            # Pure-Python DLL dependency scan (Dependency Walker is a GUI tool that fails under Wine).
+            "--experimental=force-dependencies-pefile",
             f"--windows-icon-from-ico={ROOT / 'assets' / 'icon.ico'}",
             # GUI app without a console window; when started from a terminal with
             # --cli it attaches to that terminal so output is visible.
@@ -78,6 +85,7 @@ def main() -> int:
     subprocess.run(cmd, check=True, cwd=ROOT, env=env)
 
     built = build_dir / "app.dist"
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(built), out_dir)
     shutil.copytree(ROOT / "vendor" / "ffmpeg" / PLAT, out_dir / "ffmpeg", symlinks=True)
     shutil.copy2(ROOT / "README.md", out_dir / "README.md")
@@ -93,7 +101,7 @@ def main() -> int:
 
     archive_base = dist / f"{APP}-{ver}-{PLAT}-x64"
     if IS_WIN:
-        archive = archive_base.with_suffix(".zip")
+        archive = Path(str(archive_base) + ".zip")
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
             for p in sorted(out_dir.rglob("*")):
                 zf.write(p, Path(APP) / p.relative_to(out_dir))

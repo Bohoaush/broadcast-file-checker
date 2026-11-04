@@ -147,23 +147,42 @@ def measure(
     """Measure loudness of audio streams ``0:a:k`` of *path*.
 
     *streams* is either a list of audio-stream indices, or a mapping from that
-    index to an ffmpeg filter chain applied before measuring (used to simulate
-    processing without writing a file). Returns ``{k: LoudnessResult}``.
+    index to an ffmpeg filter chain applied before measuring. Returns ``{k: LoudnessResult}``.
     """
     chains = dict(streams) if isinstance(streams, Mapping) else {k: "" for k in streams}
-    if not chains:
+    return measure_graph(
+        path, [], {k: (f"[0:a:{k}]", c) for k, c in chains.items()}, duration=duration,
+        dual_mono=dual_mono_streams, on_progress=on_progress, cancel=cancel,
+    )
+
+
+def measure_graph(
+    path: str,
+    fragments: Sequence[str],
+    outputs: Mapping[int, tuple[str, str]],
+    duration: Optional[float] = None,
+    dual_mono: Sequence[int] = (),
+    on_progress: Optional[Callable[[float], None]] = None,
+    cancel: Optional[threading.Event] = None,
+) -> dict[int, LoudnessResult]:
+    """Measure arbitrary signals of a filter graph built on *path*.
+
+    *fragments* are filter-graph fragments producing labelled signals; *outputs* maps a
+    result key to ``(label, chain)`` - the signal to measure and an optional filter chain
+    applied before measuring. Returns ``{key: LoudnessResult}``.
+    """
+    if not outputs:
         return {}
-    parts = []
-    args: list[str] = ["-i", path]
-    for k, chain in chains.items():
+    parts = list(fragments)
+    for k, (label, chain) in outputs.items():
         pre = f"{chain}," if chain else ""
-        parts.append(f"[0:a:{k}]{pre}{ebur128_filter(k, k in dual_mono_streams)}[o{k}]")
-    args += ["-filter_complex", ";".join(parts)]
-    for k in chains:
+        parts.append(f"{label}{pre}{ebur128_filter(k, k in dual_mono)}[o{k}]")
+    args: list[str] = ["-i", path, "-filter_complex", ";".join(parts)]
+    for k in outputs:
         args += ["-map", f"[o{k}]"]
     args += ["-f", "null", "-"]
 
-    parser = _Parser(list(chains))
+    parser = _Parser(list(outputs))
 
     def on_time(t: float) -> None:
         if on_progress and duration:

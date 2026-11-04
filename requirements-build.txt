@@ -4,3 +4,4 @@ ordered-set==4.1.0
 zstandard==0.25.0
 patchelf==0.19.3.0; sys_platform == "linux"
 pytest==9.2.0
+pefile==2024.8.26; sys_platform == "win32"

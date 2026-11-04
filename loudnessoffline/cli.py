@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 from . import __version__
 from .ffmpeg import FFmpegError
+from .programs import PAIRING_AUTO, PAIRINGS
 from .processing import MODE_BOTH, MODE_LIMIT, MODE_LOUDNESS, FileJob, Settings, analyze, export
 from .report import text_report, write_report
 
@@ -28,6 +30,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--release", type=float, default=d.release_ms, help="limiter release, ms")
     p.add_argument("--no-clip", action="store_true", help="never hard-clip")
     p.add_argument("--dual-mono", action="store_true", help="measure mono as dual-mono")
+    p.add_argument("--pairing", choices=list(PAIRINGS), default=PAIRING_AUTO,
+                   help="auto = pair consecutive mono tracks into stereo programmes (default), "
+                        "pairs = also split multichannel streams into channel pairs, streams = each stream alone")
     p.add_argument("-o", "--output-dir", default="", help="output folder (default: next to the source)")
     p.add_argument("-s", "--suffix", default=d.suffix, help="output file name suffix (default _r128)")
     p.add_argument("-y", "--overwrite", action="store_true", help="overwrite existing outputs")
@@ -37,10 +42,25 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _setup_streams() -> None:
+    """Windows: redirected output defaults to the ANSI code page (cp1252), which cannot encode
+    characters used in reports; a GUI-subsystem exe started without a console has no streams."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+        elif hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv: list[str]) -> int:
+    _setup_streams()
     a = build_parser().parse_args(argv)
     s = Settings(mode=a.mode, target_lufs=a.target, true_peak=a.true_peak, tolerance_lu=a.tolerance,
-                 attack_ms=a.attack, release_ms=a.release, clip=not a.no_clip, dual_mono=a.dual_mono,
+                 attack_ms=a.attack, release_ms=a.release, clip=not a.no_clip, dual_mono=a.dual_mono, pairing=a.pairing,
                  output_dir=a.output_dir, suffix=a.suffix, overwrite=a.overwrite)
     if a.export and not s.suffix and not s.output_dir:
         print("error: an empty suffix needs --output-dir (sources are never overwritten)", file=sys.stderr)
@@ -69,8 +89,7 @@ def main(argv: list[str]) -> int:
         if not a.quiet and sys.stderr.isatty():
             print("\r" + " " * 50 + "\r", end="", file=sys.stderr)
         print(text_report(job, s) + "\n", flush=True)
-        ok = (all(s.goals_met(r) for r in job.after.values()) if a.export
-              else all(s.conforms(r) for r in job.before.values()))
+        ok = s.file_goals_met(job.after) if a.export else s.file_conforms(job.before)
         if job.info and not ok:
             rc = rc or 3
     if a.report:
