@@ -82,17 +82,21 @@ def _popen_kwargs() -> dict:
     return kw
 
 
-def run_capture(args: Sequence[str], timeout: float = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        list(args),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        **_popen_kwargs(),
-    )
+def run_capture(args: Sequence[str], timeout: float = 600) -> subprocess.CompletedProcess:
+    # Generous timeout: probing a large MXF on a slow network share can take minutes.
+    try:
+        return subprocess.run(
+            list(args),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            **_popen_kwargs(),
+        )
+    except subprocess.TimeoutExpired as e:
+        raise FFmpegError(f"{Path(args[0]).name} did not finish within {timeout:.0f} s") from e
 
 
 @dataclass

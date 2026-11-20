@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from array import array
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Mapping, Optional, Sequence
 
-from .ffmpeg import run_ffmpeg
+from .ffmpeg import Cancelled, run_ffmpeg
 
 SILENCE_FLOOR = -70.0  # ebur128 reports -70 LUFS when everything is gated out
+MAX_PARALLEL_MEASUREMENTS = 8  # ffmpeg processes measuring programmes of one file at a time
 
 
 @dataclass
@@ -223,44 +226,94 @@ def measure(
     """
     chains = dict(streams) if isinstance(streams, Mapping) else {k: "" for k in streams}
     return measure_graph(
-        path, [], {k: (f"[0:a:{k}]", c) for k, c in chains.items()}, duration=duration,
+        path, {k: ((), f"[0:a:{k}]", c) for k, c in chains.items()}, duration=duration,
         dual_mono=dual_mono_streams, on_progress=on_progress, cancel=cancel,
     )
 
 
 def measure_graph(
     path: str,
-    fragments: Sequence[str],
-    outputs: Mapping[int, tuple[str, str]],
+    outputs: Mapping[int, tuple[Sequence[str], str, str]],
     duration: Optional[float] = None,
     dual_mono: Sequence[int] = (),
     on_progress: Optional[Callable[[float], None]] = None,
     cancel: Optional[threading.Event] = None,
 ) -> dict[int, LoudnessResult]:
-    """Measure arbitrary signals of a filter graph built on *path*.
+    """Measure arbitrary signals built from *path*.
 
-    *fragments* are filter-graph fragments producing labelled signals; *outputs* maps a
-    result key to ``(label, chain)`` - the signal to measure and an optional filter chain
-    applied before measuring. Returns ``{key: LoudnessResult}``.
+    *outputs* maps a result key to ``(fragments, label, chain)``: filter-graph fragments
+    producing labelled signals, the label of the signal to measure, and an optional filter
+    chain applied before measuring. Returns ``{key: LoudnessResult}``.
+
+    Each output is measured by its own ffmpeg process, several at a time. ebur128's
+    true-peak oversampling is the expensive part, and inside one ffmpeg filter graph it runs
+    on a single core for all programmes, which makes files with many tracks (e.g. 8-track
+    MXF) very slow. Separate filter graphs in one process would run in parallel, but their
+    per-frame log lines interleave on stderr. ffmpeg skips the packets of streams a process
+    does not use, so each process reads little more than the audio it measures.
     """
     if not outputs:
         return {}
-    parts = list(fragments)
-    for k, (label, chain) in outputs.items():
+    keys = list(outputs)
+    stop = threading.Event()  # set on the first failure or on *cancel*
+    lock = threading.Lock()
+    fractions = {k: 0.0 for k in keys}
+
+    def report(k: int, f: float) -> None:
+        if not on_progress:
+            return
+        with lock:
+            fractions[k] = f
+            total = sum(fractions.values()) / len(fractions)
+        on_progress(min(1.0, total))
+
+    def one(k: int) -> LoudnessResult:
+        if stop.is_set():
+            raise Cancelled("cancelled")
+        fragments, label, chain = outputs[k]
         pre = f"{chain}," if chain else ""
-        parts.append(f"{label}{pre}{ebur128_filter(k, k in dual_mono)}[o{k}]")
-    args: list[str] = ["-i", path, "-filter_complex", ";".join(parts)]
-    for k in outputs:
-        args += ["-map", f"[o{k}]"]
-    args += ["-f", "null", "-"]
+        graph = ";".join([*fragments, f"{label}{pre}{ebur128_filter(k, k in dual_mono)}[o{k}]"])
+        parser = _Parser([k])
 
-    parser = _Parser(list(outputs))
+        def on_time(t: float) -> None:
+            if duration:
+                report(k, min(1.0, t / duration))
 
-    def on_time(t: float) -> None:
-        if on_progress and duration:
-            on_progress(min(1.0, t / duration))
+        try:
+            run_ffmpeg(["-i", path, "-filter_complex", graph, "-map", f"[o{k}]", "-f", "null", "-"],
+                       on_stderr_line=parser.feed, on_time=on_time, cancel=stop)
+        except BaseException:
+            stop.set()
+            raise
+        report(k, 1.0)
+        return parser.results[k]
 
-    run_ffmpeg(args, on_stderr_line=parser.feed, on_time=on_time, cancel=cancel)
+    def watch_cancel() -> None:
+        while not stop.wait(0.1):
+            if cancel is not None and cancel.is_set():
+                stop.set()
+
+    watcher = threading.Thread(target=watch_cancel, daemon=True)
+    watcher.start()
+    workers = max(1, min(len(keys), os.cpu_count() or 1, MAX_PARALLEL_MEASUREMENTS))
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {k: pool.submit(one, k) for k in keys}
+            errors: list[BaseException] = []
+            results: dict[int, LoudnessResult] = {}
+            for k, fut in futures.items():
+                try:
+                    results[k] = fut.result()
+                except BaseException as e:  # noqa: BLE001 - re-raised below
+                    errors.append(e)
+    finally:
+        stop.set()
+        watcher.join(timeout=1)
+    if cancel is not None and cancel.is_set():
+        raise Cancelled("cancelled")
+    if errors:
+        # report the real failure, not the processes stopped because of it
+        raise next((e for e in errors if not isinstance(e, Cancelled)), errors[0])
     if on_progress:
         on_progress(1.0)
-    return parser.results
+    return results

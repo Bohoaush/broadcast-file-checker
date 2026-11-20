@@ -155,10 +155,12 @@ def measure_programs(job: FileJob, settings: Settings, chains: dict[int, str], p
     assert job.info is not None
     audio = {s.type_index: s for s in job.info.audio_streams}
     progs = [p for p in job.programs if only is None or p.key in only]
-    frags, labels = input_graph(progs, audio)
-    outputs = {p.key: (labels[p.key], chains.get(p.key, "")) for p in progs}
+    outputs = {}
+    for p in progs:  # one filter graph per programme, so they are measured in parallel
+        frags, labels = input_graph([p], audio, tag=f"p{p.key}_")
+        outputs[p.key] = (frags, labels[p.key], chains.get(p.key, ""))
     dual = [p.key for p in progs if settings.dual_mono and p.is_mono]
-    return measure_graph(path or job.path, frags, outputs, duration=job.info.duration, dual_mono=dual,
+    return measure_graph(path or job.path, outputs, duration=job.info.duration, dual_mono=dual,
                          on_progress=on_progress, cancel=cancel)
 
 
@@ -274,6 +276,17 @@ def _disposition(st: StreamInfo) -> str:
     return "+".join(flags) if flags else "0"
 
 
+def _stream_groups(progs: list[Program]) -> list[list[Program]]:
+    """Split programmes into groups that share no audio stream (connected components)."""
+    groups: list[tuple[set[int], list[Program]]] = []
+    for p in progs:
+        streams = set(p.streams)
+        hit = [g for g in groups if g[0] & streams]
+        merged = (streams.union(*(g[0] for g in hit)), [q for g in hit for q in g[1]] + [p])
+        groups = [g for g in groups if not any(g is h for h in hit)] + [merged]
+    return [sorted(g[1], key=lambda p: p.key) for g in groups]
+
+
 def _export_once(job: FileJob, settings: Settings, out_path: str, on_time, cancel) -> None:
     assert job.info is not None
     info = job.info
@@ -290,18 +303,21 @@ def _export_once(job: FileJob, settings: Settings, out_path: str, on_time, cance
         if grown == touched:
             break
         touched = grown
-    graph: list[str] = []
+    # One filter graph per group of programmes sharing streams: ffmpeg runs each graph in
+    # its own thread, so e.g. the four pairs of an 8-track MXF are limited in parallel.
+    graphs: list[str] = []
     stream_out: dict[int, str] = {}
-    if progs:
-        frags, labels = input_graph(progs, audio, tag="i")
-        graph += frags
+    for n, group in enumerate(_stream_groups(progs)):
+        frags, labels = input_graph(group, audio, tag=f"i{n}_")
+        graph = list(frags)
         processed: dict[int, str] = {}
-        for p in progs:
+        for p in group:
             new = f"[q{p.key}]"
             graph.append(f"{labels[p.key]}{chains[p.key] or 'anull'}{new}")
             processed[p.key] = new
-        frags, stream_out = output_graph(progs, processed, audio)
-        graph += frags
+        frags, outs = output_graph(group, processed, audio, tag=f"o{n}_")
+        graphs.append(";".join(graph + frags))
+        stream_out.update(outs)
     maps: list[str] = []
     codec_args: list[str] = []
     for o, st in enumerate(info.streams):
@@ -313,8 +329,8 @@ def _export_once(job: FileJob, settings: Settings, out_path: str, on_time, cance
             maps += ["-map", f"0:{st.index}"]
             codec_args += [f"-c:{o}", "copy"]
     args = ["-y", "-i", info.path]
-    if graph:
-        args += ["-filter_complex", ";".join(graph)]
+    for g in graphs:
+        args += ["-filter_complex", g]
     args += maps + codec_args + ["-map_metadata", "0", "-map_chapters", "0", "-max_muxing_queue_size", "4096"]
     if Path(out_path).suffix.lower() in (".wav", ".bwf"):
         args += ["-rf64", "auto", "-write_bext", "1"]
