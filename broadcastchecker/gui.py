@@ -304,7 +304,7 @@ class MainWindow(QMainWindow):
         self.graph_stage.addItem("Source", "source")
         self.graph_stage.addItem("Output", "output")
         row.addWidget(self.graph_stage)
-        hint = QLabel("Hover for values · wheel: zoom · drag: pan · double-click: whole file")
+        hint = QLabel("Hover for values · wheel: zoom · drag or sideways scroll: pan · double-click: whole file")
         hint.setStyleSheet("color: palette(mid);")
         row.addWidget(hint, 1)
         self.graph_save = QPushButton("Save PNG…")

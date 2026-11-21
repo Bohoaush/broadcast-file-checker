@@ -331,7 +331,7 @@ def render_png(g: GraphData, path: str, width: int = 1600, height: int = 700) ->
 
 
 class LoudnessGraph(QWidget):
-    """Interactive graph: hover for values, wheel to zoom, drag to pan, double-click to reset."""
+    """Interactive graph: hover for values, wheel to zoom, drag or scroll sideways to pan, double-click to reset."""
 
     viewChanged = Signal()
 
@@ -405,8 +405,26 @@ class LoudnessGraph(QWidget):
             return
         full0, full1 = self._full()
         a, b = self.view or (full0, full1)
+        dx, dy = ev.angleDelta().x(), ev.angleDelta().y()
+        if abs(dx) > abs(dy):
+            # Horizontal scroll (tilt wheel, touchpad swipe) pans a zoomed view.
+            if self.view is not None:
+                span = b - a
+                px = ev.pixelDelta().x()
+                if px:
+                    dt = -px / max(1.0, self._plot.width()) * span
+                else:
+                    dt = -dx / 120 * span * 0.1
+                a2 = min(max(full0, a + dt), full1 - span)
+                self.view = (a2, a2 + span)
+                self.cursor_t = self._t_at(ev.position().x())
+                self.update()
+            ev.accept()
+            return
+        if dy == 0:
+            return
         center = self._t_at(ev.position().x())
-        factor = 0.8 if ev.angleDelta().y() > 0 else 1.25
+        factor = 0.8 if dy > 0 else 1.25
         span = min(full1 - full0, max(2.0, (b - a) * factor))
         frac = (center - a) / (b - a) if b > a else 0.5
         a2 = min(max(full0, center - frac * span), full1 - span)
