@@ -29,7 +29,7 @@ from .analysis import peak_events
 from .graph import GraphData, LoudnessGraph, render_png
 from .report import fmt_duration, job_timecode, text_report, write_loudness_log, write_peak_log, write_report
 
-APP_NAME = "LoudnessOffline"
+APP_NAME = "BroadcastFileChecker"
 
 MEDIA_EXTS = {
     ".wav", ".bwf", ".w64", ".rf64", ".aif", ".aiff", ".aifc", ".flac", ".alac", ".mp3", ".mp2", ".m4a", ".aac",

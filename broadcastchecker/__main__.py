@@ -10,8 +10,8 @@ def main() -> int:
         from .cli import main as cli_main
         return cli_main(args[1:])
     if args and args[0] in ("-h", "--help"):
-        print("Usage: loudnessoffline [FILES...]          start the GUI\n"
-              "       loudnessoffline --cli --help        command-line usage")
+        print("Usage: broadcastchecker [FILES...]          start the GUI\n"
+              "       broadcastchecker --cli --help        command-line usage")
         return 0
     from .gui import main as gui_main
     return gui_main(sys.argv)

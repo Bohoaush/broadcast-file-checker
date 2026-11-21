@@ -25,7 +25,7 @@ class Cancelled(RuntimeError):
 
 def _candidate_dirs() -> list[Path]:
     dirs: list[Path] = []
-    env = os.environ.get("LOUDNESSOFFLINE_FFMPEG_DIR")
+    env = os.environ.get("BFC_FFMPEG_DIR")
     if env:
         dirs += [Path(env), Path(env) / "bin"]
     exe_dir = Path(sys.argv[0]).resolve().parent
@@ -60,7 +60,7 @@ def ffmpeg_path() -> str:
         if not p:
             raise FFmpegError(
                 "ffmpeg was not found. Install ffmpeg, put it on PATH, or set "
-                "LOUDNESSOFFLINE_FFMPEG_DIR to the folder containing it."
+                "BFC_FFMPEG_DIR to the folder containing it."
             )
         _cache["ffmpeg"] = p
     return _cache["ffmpeg"]

@@ -1,4 +1,4 @@
-"""Command-line interface (``loudnessoffline --cli ...``)."""
+"""Command-line interface (``broadcastchecker --cli ...``)."""
 from __future__ import annotations
 
 import argparse
@@ -16,7 +16,7 @@ from .report import job_timecode, text_report, write_loudness_log, write_peak_lo
 def build_parser() -> argparse.ArgumentParser:
     d = Settings()
     p = argparse.ArgumentParser(
-        prog="loudnessoffline --cli",
+        prog="broadcastchecker --cli",
         description="Measure EBU R128 loudness / true peak and optionally export conformed copies.",
     )
     p.add_argument("files", nargs="+", help="audio or video files")
@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="write the loudness curve (momentary, short-term, integrated, true peak per 100 ms) to a CSV")
     p.add_argument("--graph", metavar="DIR", help="save loudness-over-time graphs (PNG) into DIR")
     p.add_argument("-q", "--quiet", action="store_true", help="no progress output")
-    p.add_argument("--version", action="version", version=f"LoudnessOffline {__version__}")
+    p.add_argument("--version", action="version", version=f"BroadcastFileChecker {__version__}")
     return p
 
 

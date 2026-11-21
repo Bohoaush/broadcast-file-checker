@@ -8,11 +8,11 @@ from array import array
 
 import pytest
 
-from loudnessoffline.analysis import LoudnessResult, measure, peak_events
-from loudnessoffline.cli import main as cli_main
-from loudnessoffline.ffmpeg import ffmpeg_path
-from loudnessoffline.processing import Settings
-from loudnessoffline.timecode import make_timecode
+from broadcastchecker.analysis import LoudnessResult, measure, peak_events
+from broadcastchecker.cli import main as cli_main
+from broadcastchecker.ffmpeg import ffmpeg_path
+from broadcastchecker.processing import Settings
+from broadcastchecker.timecode import make_timecode
 
 
 def test_default_ceiling_is_minus_3():

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Build a native, self-contained LoudnessOffline application with Nuitka.
+"""Build a native, self-contained BroadcastFileChecker application with Nuitka.
 
     python build.py            # build for the current OS (Linux or Windows)
 
 Nuitka compiles the Python sources to C and then to machine code, so the
 distribution contains no .py/.pyc source files. Result:
 
-    dist/<os>/LoudnessOffline/            the application folder
-        LoudnessOffline[.exe]             start this
+    dist/<os>/BroadcastFileChecker/            the application folder
+        BroadcastFileChecker[.exe]             start this
         ffmpeg/bin, ffmpeg/lib            bundled LGPL FFmpeg
-    dist/LoudnessOffline-<ver>-<os>-x64.zip|.tar.gz
+    dist/BroadcastFileChecker-<ver>-<os>-x64.zip|.tar.gz
 
 The official builds are made in Docker (tools/docker-build.sh, also used by GitHub Actions):
 Linux in Ubuntu 22.04, Windows under Wine with the Windows CPython and MinGW64.
@@ -26,13 +26,13 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-APP = "LoudnessOffline"
+APP = "BroadcastFileChecker"
 IS_WIN = os.name == "nt"
 PLAT = "windows" if IS_WIN else "linux"
 
 
 def version() -> str:
-    text = (ROOT / "loudnessoffline" / "__init__.py").read_text(encoding="utf-8")
+    text = (ROOT / "broadcastchecker" / "__init__.py").read_text(encoding="utf-8")
     return re.search(r'__version__ = "([^"]+)"', text).group(1)
 
 
@@ -94,7 +94,7 @@ def main() -> int:
         f"--file-version={ver}",
         f"--product-version={ver}",
         "--file-description=EBU R128 loudness meter and normaliser",
-        "--copyright=LoudnessOffline",
+        "--copyright=BroadcastFileChecker",
         str(ROOT / "app.py"),
     ]
     if IS_WIN:
@@ -128,7 +128,7 @@ def main() -> int:
         if not bundle_xcb_libs(out_dir):
             return 1
 
-    leftovers = [p for p in out_dir.rglob("*") if p.suffix in (".py", ".pyc") and "loudnessoffline" in p.as_posix()]
+    leftovers = [p for p in out_dir.rglob("*") if p.suffix in (".py", ".pyc") and "broadcastchecker" in p.as_posix()]
     if leftovers:
         print("ERROR: application source leaked into the build:", leftovers, file=sys.stderr)
         return 1

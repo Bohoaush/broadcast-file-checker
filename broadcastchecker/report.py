@@ -233,7 +233,7 @@ def write_report(jobs: Iterable[FileJob], settings: Settings, path: str) -> None
     ext = Path(path).suffix.lower()
     if ext == ".json":
         data = {
-            "generator": f"LoudnessOffline {__version__}",
+            "generator": f"BroadcastFileChecker {__version__}",
             "standard": "EBU R128 / ITU-R BS.1770",
             "settings": {
                 "mode": settings.mode,
@@ -283,7 +283,7 @@ def write_report(jobs: Iterable[FileJob], settings: Settings, path: str) -> None
                 })
         _write(path, buf.getvalue(), encoding="utf-8-sig", newline="")
     else:
-        head = [f"LoudnessOffline {__version__} - EBU R128 loudness report", settings_line(settings), ""]
+        head = [f"BroadcastFileChecker {__version__} - EBU R128 loudness report", settings_line(settings), ""]
         body = "\n\n".join(text_report(j, settings) for j in jobs)
         _write(path, "\n".join(head) + body + "\n", encoding="utf-8")
 

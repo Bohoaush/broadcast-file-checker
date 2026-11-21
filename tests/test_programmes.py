@@ -5,10 +5,10 @@ import subprocess
 
 import pytest
 
-from loudnessoffline.ffmpeg import ffmpeg_path
-from loudnessoffline.probe import StreamInfo, probe
-from loudnessoffline.processing import FileJob, Settings, analyze, export
-from loudnessoffline.programs import PAIRING_AUTO, PAIRING_PAIRS, PAIRING_STREAMS, build_programs
+from broadcastchecker.ffmpeg import ffmpeg_path
+from broadcastchecker.probe import StreamInfo, probe
+from broadcastchecker.processing import FileJob, Settings, analyze, export
+from broadcastchecker.programs import PAIRING_AUTO, PAIRING_PAIRS, PAIRING_STREAMS, build_programs
 
 NOISE = "anoisesrc=color=pink:amplitude=0.25:d=6:r=48000,volume='if(lt(mod(t,3),1),2.5,1)':eval=frame"
 
@@ -81,7 +81,7 @@ def test_xdcam_pair_measured_as_stereo_and_silence_ignored(xdcam):
 
 
 def test_all_silent_does_not_conform():
-    from loudnessoffline.analysis import LoudnessResult
+    from broadcastchecker.analysis import LoudnessResult
     silent = LoudnessResult(integrated=-70.0, true_peak=float("-inf"))
     assert not Settings().file_conforms({0: silent, 1: silent})
 

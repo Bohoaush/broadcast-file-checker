@@ -5,10 +5,10 @@ import subprocess
 
 import pytest
 
-from loudnessoffline.analysis import measure, _Parser
-from loudnessoffline.ffmpeg import ffmpeg_path
-from loudnessoffline.probe import probe, _probe_ffmpeg
-from loudnessoffline.processing import (
+from broadcastchecker.analysis import measure, _Parser
+from broadcastchecker.ffmpeg import ffmpeg_path
+from broadcastchecker.probe import probe, _probe_ffmpeg
+from broadcastchecker.processing import (
     MODE_BOTH, MODE_LIMIT, MODE_LOUDNESS, FileJob, Settings, analyze, export,
 )
 

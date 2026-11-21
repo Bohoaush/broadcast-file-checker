@@ -37,19 +37,19 @@ jobs:
         with:
           context: .
           file: docker/${{ matrix.platform }}.Dockerfile
-          tags: loudnessoffline-build-${{ matrix.platform }}
+          tags: bfc-build-${{ matrix.platform }}
           load: true
           cache-from: type=gha,scope=${{ matrix.platform }}
           cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
 
-      - name: Build LoudnessOffline
+      - name: Build BroadcastFileChecker
         env:
           SKIP_IMAGE_BUILD: "1"
         run: tools/docker-build.sh ${{ matrix.platform }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: LoudnessOffline-${{ matrix.platform }}
+          name: BroadcastFileChecker-${{ matrix.platform }}
           path: |
             dist/*.zip
             dist/*.tar.gz
@@ -62,17 +62,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: LoudnessOffline-windows
+          name: BroadcastFileChecker-windows
       - name: Measure and export a test file
         shell: pwsh
         run: |
           Expand-Archive -Path (Get-ChildItem *.zip).FullName -DestinationPath app
-          $exe = "app\LoudnessOffline\LoudnessOffline.exe"
-          $ff = "app\LoudnessOffline\ffmpeg\bin\ffmpeg.exe"
+          $exe = "app\BroadcastFileChecker\BroadcastFileChecker.exe"
+          $ff = "app\BroadcastFileChecker\ffmpeg\bin\ffmpeg.exe"
           & $ff -v error -f lavfi -i "sine=f=1000:d=5" -af "pan=stereo|c0=c0|c1=c0" -c:a pcm_s24le test.wav
           # GUI-subsystem exe: wait for it explicitly and check the exit code
           $p = Start-Process -FilePath $exe -ArgumentList "--cli","test.wav","-e","-t","-23","-o","out","-r","out\report.json","--peak-log","out\logs\peaks.csv","--graph","out\graphs" -Wait -NoNewWindow -PassThru
-          if ($p.ExitCode -ne 0) { throw "LoudnessOffline exited with $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) { throw "BroadcastFileChecker exited with $($p.ExitCode)" }
           if (-not (Test-Path out\test_r128.wav)) { throw "export missing" }
           if (-not (Test-Path out\logs\peaks.csv)) { throw "peak log missing" }
           $png = Get-ChildItem out\graphs\*.png
@@ -87,7 +87,7 @@ jobs:
       - name: GUI starts
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath "app\LoudnessOffline\LoudnessOffline.exe" -PassThru
+          $p = Start-Process -FilePath "app\BroadcastFileChecker\BroadcastFileChecker.exe" -PassThru
           Start-Sleep -Seconds 15
           if ($p.HasExited) { throw "GUI exited early with code $($p.ExitCode)" }
           Stop-Process -Id $p.Id
