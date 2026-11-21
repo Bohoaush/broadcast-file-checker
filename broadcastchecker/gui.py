@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPixmap, QPainter
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
@@ -64,21 +64,11 @@ BAD = QColor(215, 58, 73)
 
 
 def app_icon() -> QIcon:
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setBrush(QColor("#9333ea"))
-    p.setPen(Qt.NoPen)
-    p.drawRoundedRect(0, 0, 64, 64, 14, 14)
-    p.setPen(QColor("white"))
-    f = QFont()
-    f.setPixelSize(34)
-    f.setBold(True)
-    p.setFont(f)
-    p.drawText(pm.rect(), Qt.AlignCenter, "L")
-    p.end()
-    return QIcon(pm)
+    package = Path(__file__).resolve().parent
+    icon = package / "icon.ico"
+    if not icon.is_file():
+        icon = package.parent / "assets" / "icon.ico"
+    return QIcon(str(icon))
 
 
 # --------------------------------------------------------------------------- workers

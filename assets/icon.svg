@@ -1,4 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#c026d3"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">BF</text>
+  <defs>
+    <linearGradient id="shade" x1="0" y1="0" x2="0%" y2="100%">
+      <stop stop-color="#fff" stop-opacity=".13"/>
+      <stop offset=".38" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#121830" stop-opacity=".21"/>
+    </linearGradient>
+  </defs>
+  <path fill="#eee8cf" d="M13 0A13 13 0 0 0 0 13v38a13 13 0 0 0 13 13Z"/>
+  <path fill="#efc660" d="M10.667 0h10.667v64H10.667z"/>
+  <path fill="#74cfd7" d="M21.333 0H32v64H21.333z"/>
+  <path fill="#83c780" d="M32 0h10.667v64H32z"/>
+  <path fill="#bd8bc9" d="M42.667 0h10.667v64H42.667z"/>
+  <path fill="#e97975" d="M53.333 .211A13 13 0 0 1 64 13v38a13 13 0 0 1-10.667 12.789Z"/>
+  <rect width="64" height="64" rx="13" fill="url(#shade)"/>
+  <path fill="#111927" fill-opacity=".88" d="M0 18h64v25H0z"/>
+  <path id="waveform" stroke="#fff9e9" stroke-width="1.12" stroke-linecap="round" d="
+    M4.56 29.86v1.28 M6.42 28.86v3.28 M8.28 29.56v1.88 M10.14 28.06v4.88 M12.00 25.26v10.48
+    M13.86 27.06v6.88 M15.72 23.36v14.28 M17.58 21.06v18.88 M19.44 24.26v12.48 M21.30 22.16v16.68
+    M23.16 26.06v8.88 M25.02 23.76v13.48 M26.88 26.56v7.88 M28.74 28.76v3.48 M30.60 27.86v5.28
+    M32.46 26.06v8.88 M34.32 23.46v14.08 M36.18 20.16v20.68 M38.04 24.66v11.68 M39.90 21.46v18.08
+    M41.76 23.06v14.88 M43.62 25.46v10.08 M45.48 23.86v13.28 M47.34 26.76v7.48 M49.20 27.86v5.28
+    M51.06 29.26v2.48 M52.92 28.06v4.88 M54.78 25.56v9.88 M56.64 27.76v5.48 M58.50 28.96v3.08
+    M60.36 29.66v1.68"/>
+  <path id="waveform-small" display="none" stroke="#fff9e9" stroke-width="2.1" stroke-linecap="round" d="
+    M5.05 29.35v2.30 M8.77 28.55v3.90 M12.49 25.75v9.50 M16.21 21.55v17.90 M19.93 22.65v15.70
+    M23.65 24.25v12.50 M27.37 27.05v6.90 M31.09 26.55v7.90 M34.81 20.65v19.70 M38.53 21.95v17.10
+    M42.25 23.55v13.90 M45.97 24.35v12.30 M49.69 28.35v4.30 M53.41 26.05v8.90 M57.13 28.25v4.50 M60.85 30.15v0.70"/>
+  <circle cx="48.5" cy="48.5" r="14" fill="#142338"/>
+  <circle cx="48.5" cy="48.5" r="11.4" fill="#a4fad4"/>
+  <path d="m43.2 48.4 3.8 3.8 7.1-7.3" fill="none" stroke="#142338" stroke-width="3.2"
+        stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

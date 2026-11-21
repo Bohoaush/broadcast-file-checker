@@ -90,6 +90,7 @@ def main() -> int:
         "--nofollow-import-to=tkinter,unittest,pydoc,doctest,pytest",
         # web interface of the watch-folder service (--server)
         f"--include-data-dir={ROOT / 'broadcastchecker' / 'server' / 'static'}=broadcastchecker/server/static",
+        f"--include-data-files={ROOT / 'assets' / 'icon.ico'}=broadcastchecker/icon.ico",
         f"--output-dir={build_dir}",
         f"--output-filename={APP}",
         f"--product-name={APP}",
