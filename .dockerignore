@@ -2,3 +2,6 @@
 !requirements.txt
 !requirements-build.txt
 !docker/
+!tools/fetch_ffmpeg.py
+!broadcastchecker/
+**/__pycache__

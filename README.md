@@ -1,14 +1,132 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# LoudnessOffline
+# Broadcast File Checker
 
-Desktop app for **Linux and Windows** that measures **EBU R128 / ITU-R BS.1770** loudness and
-true peak of audio and video files, and optionally exports copies **in the same format** with
-conformed loudness and true-peak levels.
+Technical QC for broadcast media files. Checks each file against a **format profile**
+(container, video, audio, time code) and measures **EBU R128 / ITU-R BS.1770** loudness and
+true peak. It runs three ways:
 
-## Features
+- a **watch-folder service with a web interface** (Docker), which checks every file copied into
+  the watched folders and keeps the results;
+- a **desktop app** for Linux and Windows (drag & drop, loudness normalisation / export);
+- a **command line** for scripts.
 
-- Import audio and video files: drag & drop, files or whole folders (WAV/BWF, FLAC, MP3, AAC/M4A,
+It started as LoudnessOffline; the loudness meter and normaliser are unchanged and described below.
+
+## Format profiles
+
+A profile lists what an accepted file looks like. The default is **XDCAM HD422 1080i50**:
+
+| | Requirement |
+|---|---|
+| Container | MXF, operational pattern OP1a, `.mxf` |
+| Video | MPEG-2 4:2:2 Profile @ High Level, 50 Mb/s, 1920×1080, 25 fps interlaced, top field first, yuv422p, 16:9 |
+| Audio | 8 tracks, each mono PCM 24 bit, 48 kHz (1152 kb/s) |
+| Time code | present and continuous |
+| Loudness | −23 LUFS ±0.5 LU, true peak ≤ −3 dBTP (silent track pairs are ignored) |
+
+Also built in: XDCAM HD422 1080p25, XDCAM HD422 720p50, and *Loudness only* (no format requirements).
+You can add your own profiles or replace the built-in ones (web interface → *Profiles*, or a
+`profiles.json` file). Leave a requirement out to skip that check.
+
+What is checked, and how:
+
+- **Container and streams** come from ffprobe (container, MXF operational pattern, codec, size,
+  frame rate, pixel format, aspect ratio, audio tracks, codec, sample rate, bit depth, bit rate).
+- **The MPEG-2 video bitstream is scanned** (headers only; nothing is decoded): profile and level,
+  the field order actually coded in the pictures, nominal bit rate from the sequence header, measured
+  average bit rate, GOP structure, frame count, and every **GOP time code**. The time code is
+  continuous when every GOP starts exactly where the previous one ended. Each jump is listed with its
+  position, the expected value and the value found. The scan also warns when the first GOP time code
+  doesn't match the container's start time code.
+- **Loudness** of every audio programme (track pairs A1+A2, A3+A4, …).
+- **The file is read once.** One ffmpeg process measures loudness and copies out the video bitstream
+  in the same pass. This matters for files on network shares: an 8-track XDCAM file is read
+  once instead of once per track pair. For 8-track XDCAM this runs at about 40× real time on one core,
+  faster than a gigabit link can deliver the file.
+
+## Watch folder service (Docker, web interface)
+
+```bash
+docker compose up -d --build        # then open http://<host>:8080/
+```
+
+Edit `docker-compose.yml` first: mount your watch folders under `/watch` (read-only is enough), and
+optionally a network share (there is an SMB/CIFS example). On first start, `/watch` becomes a watch
+folder with the XDCAM HD422 1080i50 profile. Add more folders, each with its own profile, under *Settings*.
+
+How it behaves:
+
+- **Files are only read.** Nothing is locked, moved, renamed or written next to them. Reports
+  go to the data folder, or to a reports folder you choose.
+- **Files still being copied are left alone.** A file is checked once its size and time stamp have
+  not changed for the *stability time* (default 15 s), and once it can be opened.
+- **Renaming or moving a file is fine.** The file is recognised by its identity (inode, size,
+  time stamp). If it is being checked, the check restarts under the new name. A finished
+  result follows the file, and its reports are re-issued under the new name.
+- **A file that changes while it is checked** is cancelled and checked again once it is stable.
+  A file that disappears is cancelled. If it comes back (e.g. a share is remounted), its result is restored.
+- **Cancel** any single check (✕). It stays cancelled until you click *Check again* or the file changes.
+- **Pause all** suspends every running check at once, so they stop reading and the network is free
+  for other work. No new checks start until **Resume all**. Suspended checks then continue where they
+  stopped. Without pausing, *Max. read speed per file* caps how fast each file is read.
+- A watch folder that can't be read (share offline) is shown as an error. Its files are not
+  marked missing.
+- The checks run at low CPU priority (`BFC_NICE`, default 10).
+
+The web interface shows every file with its status, progress and time left, and the verdict with
+the failed checks. The detail view has all checks, a loudness-over-time graph with a true-peak strip,
+the passages over the ceiling (with time code), the video bitstream data and the streams.
+TXT and JSON reports can be downloaded there. Links like `http://host:8080/#file=12` open a file's
+details directly.
+
+Configuration:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BFC_CONFIG_DIR` | `/config` | `config.json` (watch folders, settings) and `profiles.json` |
+| `BFC_DATA_DIR` | `/data` | state database, reports, loudness curves |
+| `BFC_WATCH` | `/watch` | folders watched on first start (`:`-separated) |
+| `BFC_PROFILE` | `xdcam-hd422-1080i50` | their profile |
+| `BFC_PORT` | `8080` | web port |
+| `BFC_WEB_PASSWORD` | – | turns on a login (HTTP basic auth, user `BFC_WEB_USER`, default `admin`) |
+| `BFC_NICE` | `10` | CPU niceness of the checks |
+
+Without Docker: `python -m broadcastchecker --server --config ./config --data ./data` (needs
+ffmpeg/ffprobe on `PATH`, or `python tools/fetch_ffmpeg.py`). The desktop packages also run it:
+`BroadcastFileChecker --server`. Pausing suspends processes on Linux and macOS. On Windows a paused
+check is restarted from the beginning on resume.
+
+## Desktop app
+
+1. Start `BroadcastFileChecker` (Linux) or `BroadcastFileChecker.exe` (Windows).
+2. Choose the **format profile** at the top right. Choosing one also sets its loudness target, which
+   you can still change. *None* measures loudness only.
+3. Drop files onto the window. They are checked right away (several in parallel). The *Format*
+   column shows the result. The details pane below lists every check.
+4. Optionally export loudness-conformed copies: choose the processing mode and output, then
+   **Export conformed files**.
+5. **Save report…** writes TXT, CSV or JSON reports (with the format check).
+
+Output files are named `<name>_r128.<ext>`, next to the source file unless you choose an output folder.
+Source files are never overwritten.
+
+### Command line
+
+```
+BroadcastFileChecker --cli FILES... [--profile ID|none] [--profiles-file JSON] [--list-profiles]
+                     [--read-limit MBIT] [-e] [-m both|loudness|limit] [-t -23] [-p -3]
+                     [-o OUTDIR] [-s _r128] [-y] [--no-clip] [--dual-mono]
+                     [--pairing auto|pairs|streams] [-r report.json]
+                     [--peak-log peaks.csv] [--loudness-log loudness.csv] [--graph GRAPH_DIR]
+```
+
+Without `-e` it only checks. `-t`/`-p`/`--tolerance` override the profile's loudness target.
+The exit code is 0 when every file passes, 3 when something fails (format or loudness), and 1 on errors.
+
+## Loudness meter and normaliser
+
+- Desktop app: import files by drag & drop, files or whole folders (WAV/BWF, FLAC, MP3, AAC/M4A,
   Opus, Ogg, AC-3/E-AC-3, MP4/MOV, MKV, MXF, MPEG-TS, AVI, …).
 - **Audio programmes / track pairs**: audio is measured per *programme*, not per track:
   - Consecutive **mono tracks are paired** into stereo programmes (A1+A2, A3+A4, …). This is the
@@ -61,37 +179,14 @@ conformed loudness and true-peak levels.
   (up to 4 passes) and keeps the best pass.
 - Reports in TXT (with the peak log), CSV or JSON (everything, including the peak log), and a
   details pane for the selected files.
-- Command-line mode for batch jobs and scripts.
-
-## Using the app
-
-1. Start `LoudnessOffline` (Linux) or `LoudnessOffline.exe` (Windows).
-2. Drop files onto the window. They are analysed right away (several in parallel).
-3. Choose the target, processing mode and output folder or suffix on the right.
-4. Click **Export conformed files**. This processes the selected files, or all files if none are selected.
-5. **Save report…** writes the measurements.
-
-Output files are named `<name>_r128.<ext>`, next to the source file unless you choose an output folder.
-Source files are never overwritten.
-
-### Command line
-
-The same executable runs in command-line mode with `--cli`:
-
-```
-LoudnessOffline --cli FILES... [-e] [-m both|loudness|limit] [-t -23] [-p -3]
-                [-o OUTDIR] [-s _r128] [-y] [--no-clip] [--dual-mono]
-                [--pairing auto|pairs|streams] [-r report.json]
-                [--peak-log peaks.csv] [--loudness-log loudness.csv] [--graph GRAPH_DIR]
-```
-
-Without `-e` it only measures. The exit code is 0 when everything conforms, 3 when something
-doesn't conform, and 1 on errors.
 
 ## Downloads / building
 
 Pre-built Linux and Windows packages are produced by GitHub Actions (`.github/workflows/build.yml`).
-Pushing a `v*` tag publishes them as a release.
+Pushing a `v*` tag publishes them as a release. The same workflow builds and tests the Docker image
+of the watch-folder service (`docker/server.Dockerfile`, a Python slim image with the same FFmpeg
+build and no other dependencies). For `v*` tags it pushes the image to the GitHub Container Registry
+(`ghcr.io/<owner>/<repo>`).
 
 The app is compiled with **[Nuitka](https://nuitka.net)**. The Python code is translated to C and
 compiled to a native executable, so **no source code (.py/.pyc) ships** in the package; the build
@@ -105,7 +200,7 @@ tools/docker-build.sh            # Linux + Windows
 tools/docker-build.sh linux      # or just one of them
 ```
 
-This produces `dist/LoudnessOffline-<version>-linux-x64.tar.gz` and `dist/LoudnessOffline-<version>-windows-x64.zip`.
+This produces `dist/BroadcastFileChecker-<version>-linux-x64.tar.gz` and `dist/BroadcastFileChecker-<version>-windows-x64.zip`.
 CI runs the same Docker images and scripts (`docker/`), so the local builds match the CI artifacts:
 
 - **Linux** is built in Ubuntu 22.04 (glibc 2.35), so it runs on older distributions too.
@@ -128,7 +223,7 @@ then `python build.py`). The result then depends on that machine's OS and compil
 ```bash
 pip install -r requirements.txt
 python tools/fetch_ffmpeg.py        # or have ffmpeg/ffprobe on PATH
-python -m loudnessoffline           # GUI;  python -m loudnessoffline --cli --help
+python -m broadcastchecker          # GUI;  add --cli --help or --server --help
 python -m pytest tests              # tests (need requirements-build.txt)
 ```
 

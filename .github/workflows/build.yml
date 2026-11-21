@@ -71,7 +71,7 @@ jobs:
           $ff = "app\BroadcastFileChecker\ffmpeg\bin\ffmpeg.exe"
           & $ff -v error -f lavfi -i "sine=f=1000:d=5" -af "pan=stereo|c0=c0|c1=c0" -c:a pcm_s24le test.wav
           # GUI-subsystem exe: wait for it explicitly and check the exit code
-          $p = Start-Process -FilePath $exe -ArgumentList "--cli","test.wav","-e","-t","-23","-o","out","-r","out\report.json","--peak-log","out\logs\peaks.csv","--graph","out\graphs" -Wait -NoNewWindow -PassThru
+          $p = Start-Process -FilePath $exe -ArgumentList "--cli","test.wav","--profile","none","-e","-t","-23","-o","out","-r","out\report.json","--peak-log","out\logs\peaks.csv","--graph","out\graphs" -Wait -NoNewWindow -PassThru
           if ($p.ExitCode -ne 0) { throw "BroadcastFileChecker exited with $($p.ExitCode)" }
           if (-not (Test-Path out\test_r128.wav)) { throw "export missing" }
           if (-not (Test-Path out\logs\peaks.csv)) { throw "peak log missing" }
@@ -92,9 +92,59 @@ jobs:
           if ($p.HasExited) { throw "GUI exited early with code $($p.ExitCode)" }
           Stop-Process -Id $p.Id
 
+  server-image:
+    # Docker image of the watch-folder service (docker/server.Dockerfile). Pushed to GHCR for v* tags.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/server.Dockerfile
+          tags: broadcast-file-checker:ci
+          load: true
+          cache-from: type=gha,scope=server
+          cache-to: type=gha,mode=max,scope=server
+      - name: Check an XDCAM file through the watch folder
+        run: |
+          mkdir -p t/watch t/config t/data
+          docker run --rm -v "$PWD/t/watch:/watch" --entrypoint /opt/ffmpeg/bin/ffmpeg broadcast-file-checker:ci \
+            -v error -f lavfi -i testsrc2=s=1920x1080:r=25:d=3 -f lavfi -i anullsrc=r=48000:cl=mono:d=3 \
+            -map 0:v -map 1:a -map 1:a -map 1:a -map 1:a -map 1:a -map 1:a -map 1:a -map 1:a \
+            -c:v mpeg2video -profile:v 0 -level:v 2 -pix_fmt yuv422p -b:v 50M -maxrate 50M -bufsize 17825792 \
+            -flags +ildct+ilme -top 1 -field_order tt -c:a pcm_s24le -timecode 10:00:00:00 -shortest /watch/test.mxf
+          docker run -d --name bfc -p 8080:8080 -v "$PWD/t/watch:/watch:ro" -v "$PWD/t/config:/config" \
+            -v "$PWD/t/data:/data" broadcast-file-checker:ci
+          for i in $(seq 60); do
+            if curl -fs localhost:8080/api/state | grep -q '"status": "done"'; then break; fi
+            sleep 2
+          done
+          docker logs bfc
+          curl -fs localhost:8080/api/state | python3 -c "
+          import json, sys
+          f = json.load(sys.stdin)['files'][0]
+          print(f['name'], f['status'], f['verdict'], f['summary'])
+          assert f['status'] == 'done', f
+          "
+          docker stop bfc
+      - name: Push to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          image="ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag broadcast-file-checker:ci "$image:${GITHUB_REF_NAME#v}"
+          docker tag broadcast-file-checker:ci "$image:latest"
+          docker push "$image:${GITHUB_REF_NAME#v}"
+          docker push "$image:latest"
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, smoke-test-windows]
+    needs: [build, smoke-test-windows, server-image]
     runs-on: ubuntu-latest
     permissions:
       contents: write

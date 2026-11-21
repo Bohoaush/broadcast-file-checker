@@ -88,12 +88,14 @@ def main() -> int:
         "--python-flag=no_docstrings",
         "--python-flag=-O",
         "--nofollow-import-to=tkinter,unittest,pydoc,doctest,pytest",
+        # web interface of the watch-folder service (--server)
+        f"--include-data-dir={ROOT / 'broadcastchecker' / 'server' / 'static'}=broadcastchecker/server/static",
         f"--output-dir={build_dir}",
         f"--output-filename={APP}",
         f"--product-name={APP}",
         f"--file-version={ver}",
         f"--product-version={ver}",
-        "--file-description=EBU R128 loudness meter and normaliser",
+        "--file-description=Broadcast file QC: format, time code and EBU R128 loudness",
         "--copyright=BroadcastFileChecker",
         str(ROOT / "app.py"),
     ]

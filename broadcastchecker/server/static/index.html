@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Broadcast File Checker</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="icon.svg" alt="" width="28" height="28">
+    <div>
+      <div class="brand-name">Broadcast File Checker</div>
+      <div class="brand-sub" id="brand-sub">Watch-folder QC</div>
+    </div>
+  </div>
+  <div class="counts" id="counts"></div>
+  <div class="top-actions">
+    <button class="btn ghost" id="btn-scan" title="Look for new and changed files now">Scan now</button>
+    <button class="btn" id="btn-pause"><span>Pause all</span></button>
+  </div>
+</header>
+
+<div class="banner" id="paused-banner" hidden>
+  <strong>Processing is paused.</strong>
+  Running checks are suspended and stop reading files; no new checks start. Files are still watched.
+  <button class="btn small" id="btn-resume-banner">Resume</button>
+</div>
+<div class="banner error" id="conn-banner" hidden>Connection to the service lost – retrying…</div>
+
+<nav class="tabs" role="tablist">
+  <button role="tab" data-tab="files" class="active">Files</button>
+  <button role="tab" data-tab="activity">Activity</button>
+  <button role="tab" data-tab="settings">Settings</button>
+  <button role="tab" data-tab="profiles">Profiles</button>
+</nav>
+
+<main>
+  <section id="tab-files" class="tab active">
+    <div class="toolbar">
+      <div class="seg" id="filters"></div>
+      <input type="search" id="search" placeholder="Search files…" aria-label="Search files">
+    </div>
+    <div id="folder-alerts"></div>
+    <div class="table-wrap">
+      <table class="files" id="files">
+        <thead><tr>
+          <th class="c-status">Status</th><th>File</th><th>Result</th><th class="c-loud">Loudness</th>
+          <th class="c-media">Media</th><th class="c-time">Checked</th><th class="c-act"></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="empty" id="files-empty" hidden></div>
+    </div>
+  </section>
+
+  <section id="tab-activity" class="tab">
+    <ul class="events" id="events"></ul>
+  </section>
+
+  <section id="tab-settings" class="tab">
+    <form id="settings-form" class="settings" autocomplete="off">
+      <div class="card">
+        <h2>Watch folders</h2>
+        <p class="hint">Paths as the service sees them (in Docker: inside the container, e.g. <code>/watch/incoming</code>).
+          Each folder has its own format profile.</p>
+        <div id="folders"></div>
+        <button type="button" class="btn ghost" id="add-folder">+ Add folder</button>
+      </div>
+      <div class="card">
+        <h2>Processing</h2>
+        <div class="grid">
+          <label>Parallel checks<input type="number" name="workers" min="1" max="16" step="1">
+            <span class="hint">Files checked at the same time.</span></label>
+          <label>Max. read speed per file (Mbit/s)<input type="number" name="read_limit_mbps" min="0" step="10">
+            <span class="hint" id="readlimit-hint">0 = unlimited.</span></label>
+          <label>Stability time (s)<input type="number" name="stable_seconds" min="0" step="1">
+            <span class="hint">A file must stay unchanged this long before it is checked (copies in progress are left alone).</span></label>
+          <label>Scan interval (s)<input type="number" name="scan_interval" min="1" step="1">
+            <span class="hint">How often the folders are looked through.</span></label>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Files</h2>
+        <div class="grid">
+          <label>File extensions<input type="text" name="extensions"><span class="hint">Comma separated.</span></label>
+          <label>Ignore names matching<input type="text" name="ignore"><span class="hint">Patterns, e.g. <code>.*, *.tmp</code>.</span></label>
+          <label>Reports folder<input type="text" name="reports_dir" placeholder="<data>/reports">
+            <span class="hint">TXT and JSON reports. Empty = the data folder.</span></label>
+          <label>Forget missing files after (h)<input type="number" name="forget_missing_hours" min="0" step="1"></label>
+        </div>
+      </div>
+      <div class="form-actions">
+        <span class="msg" id="settings-msg"></span>
+        <button type="submit" class="btn">Save settings</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="tab-profiles" class="tab">
+    <div class="profiles" id="profile-cards"></div>
+    <div class="card">
+      <h2>Your profiles</h2>
+      <p class="hint">A JSON list of profiles. A profile with the id of a built-in one replaces it.
+        Leave a requirement out (or set it to <code>null</code>) to skip that check.</p>
+      <div class="row">
+        <select id="template-select" aria-label="Profile to copy"></select>
+        <button type="button" class="btn ghost" id="add-template">Add a copy as template</button>
+      </div>
+      <textarea id="profiles-json" spellcheck="false" rows="18"></textarea>
+      <div class="form-actions">
+        <span class="msg" id="profiles-msg"></span>
+        <button type="button" class="btn" id="save-profiles">Save profiles</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+<aside class="drawer" id="drawer" hidden aria-label="File details">
+  <div class="drawer-head">
+    <div class="drawer-title">
+      <h2 id="d-name"></h2>
+      <div class="path" id="d-path"></div>
+    </div>
+    <button class="icon-btn" id="d-close" aria-label="Close">✕</button>
+  </div>
+  <div class="drawer-body" id="d-body"></div>
+</aside>
+
+<script src="app.js"></script>
+</body>
+</html>

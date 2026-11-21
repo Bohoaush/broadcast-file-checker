@@ -1,0 +1,33 @@
+# Broadcast File Checker - watch folders + web interface on http://<host>:8080/
+#   docker compose up -d --build
+services:
+  broadcast-file-checker:
+    build:
+      context: .
+      dockerfile: docker/server.Dockerfile
+    image: broadcast-file-checker:latest
+    container_name: broadcast-file-checker
+    restart: unless-stopped
+    # user: "1000:1000"   # run as this user (it needs write access to the config and data folders)
+    ports:
+      - "8080:8080"
+    environment:
+      TZ: Europe/Prague
+      # BFC_WEB_PASSWORD: change-me   # turns on a login (user "admin", or set BFC_WEB_USER)
+      # BFC_NICE: "10"                # CPU priority of the checks (default 10 = low)
+    volumes:
+      - ./bfc-config:/config
+      - ./bfc-data:/data
+      # Watch folders. Read-only is enough: files are never modified, moved or locked.
+      - /srv/media/incoming:/watch:ro
+      # - nas-incoming:/watch/nas:ro
+
+# A network share mounted by Docker itself (SMB/CIFS). "serverino" keeps file identities stable,
+# so renames are recognised; "actimeo=1" makes size changes of files being copied visible quickly.
+# volumes:
+#   nas-incoming:
+#     driver: local
+#     driver_opts:
+#       type: cifs
+#       device: "//nas.example.local/media/incoming"
+#       o: "username=checker,password=secret,vers=3.0,ro,serverino,actimeo=1"

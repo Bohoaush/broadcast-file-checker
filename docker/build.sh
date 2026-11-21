@@ -26,7 +26,7 @@ else
   T=/tmp/smoke; rm -rf "$T"; mkdir -p "$T"
   wine "$APP\ffmpeg\bin\ffmpeg.exe" -v error -f lavfi -i "sine=f=1000:d=5" -af "pan=stereo|c0=c0|c1=c0" \
        -c:a pcm_s24le 'Z:\tmp\smoke\test.wav'
-  wine "$APP\BroadcastFileChecker.exe" --cli 'Z:\tmp\smoke\test.wav' -e -o 'Z:\tmp\smoke\out' \
+  wine "$APP\BroadcastFileChecker.exe" --cli 'Z:\tmp\smoke\test.wav' --profile none -e -o 'Z:\tmp\smoke\out' \
        -r 'Z:\tmp\smoke\out\report.json' > "$T/cli.txt" 2>&1 || { cat "$T/cli.txt"; exit 1; }
   grep -q '"output_conforms": true' "$T/out/report.json" || { cat "$T/cli.txt"; exit 1; }
   echo "Windows smoke test passed under Wine (CLI measure + export conforms)"
