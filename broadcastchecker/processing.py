@@ -127,6 +127,7 @@ class FileJob:
     error: str = ""
     video_scan: Optional[Any] = None  # esscan.EsScanResult of the MPEG-2 video bitstream
     format_report: Optional[Any] = None  # formatcheck.FormatReport against the chosen profile
+    output_report: Optional[Any] = None  # formatcheck.FormatReport of the exported file against its target
 
 
 ProgressFn = Callable[[float, str], None]
@@ -152,18 +153,22 @@ def analyze(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = N
 
 
 def measure_programs(job: FileJob, settings: Settings, chains: dict[int, str], path: Optional[str] = None,
-                     only: Optional[list[int]] = None, on_progress=None, cancel=None) -> dict[int, LoudnessResult]:
-    """Measure programmes of *path* (default: the source), optionally through processing chains."""
+                     only: Optional[list[int]] = None, on_progress=None, cancel=None, programs=None,
+                     audio_info: Optional[MediaInfo] = None, control=None) -> dict[int, LoudnessResult]:
+    """Measure programmes of *path* (default: the source), optionally through processing chains.
+
+    *programs* / *audio_info* describe a file whose audio layout differs from the source
+    (an export in another format)."""
     assert job.info is not None
-    audio = {s.type_index: s for s in job.info.audio_streams}
-    progs = [p for p in job.programs if only is None or p.key in only]
+    audio = {s.type_index: s for s in (audio_info or job.info).audio_streams}
+    progs = [p for p in (programs if programs is not None else job.programs) if only is None or p.key in only]
     outputs = {}
     for p in progs:  # one filter graph per programme, so they are measured in parallel
         frags, labels = input_graph([p], audio, tag=f"p{p.key}_")
         outputs[p.key] = (frags, labels[p.key], chains.get(p.key, ""))
     dual = [p.key for p in progs if settings.dual_mono and p.is_mono]
     return measure_graph(path or job.path, outputs, duration=job.info.duration, dual_mono=dual,
-                         on_progress=on_progress, cancel=cancel)
+                         on_progress=on_progress, cancel=cancel, control=control)
 
 
 def program_label(job: FileJob, key: int) -> str:
@@ -236,14 +241,15 @@ def initial_plan(before: LoudnessResult, settings: Settings) -> tuple[StreamPlan
     return plan, notes
 
 
-def output_path_for(path: str, settings: Settings) -> str:
+def output_path_for(path: str, settings: Settings, ext: Optional[str] = None) -> str:
     src = Path(path)
+    ext = ext or src.suffix
     out_dir = Path(settings.output_dir) if settings.output_dir else src.parent
-    out = out_dir / f"{src.stem}{settings.suffix}{src.suffix}"
+    out = out_dir / f"{src.stem}{settings.suffix}{ext}"
     if not settings.overwrite:
         n = 1
         while out.exists():
-            out = out_dir / f"{src.stem}{settings.suffix} ({n}){src.suffix}"
+            out = out_dir / f"{src.stem}{settings.suffix} ({n}){ext}"
             n += 1
     if out.resolve() == src.resolve():
         raise FFmpegError("output would overwrite the source file - choose a suffix or another folder")
@@ -289,7 +295,86 @@ def _stream_groups(progs: list[Program]) -> list[list[Program]]:
     return [sorted(g[1], key=lambda p: p.key) for g in groups]
 
 
-def _export_once(job: FileJob, settings: Settings, out_path: str, on_time, cancel) -> None:
+def _join_chain(*parts: str) -> str:
+    return ",".join(p for p in parts if p)
+
+
+def _layout_name(n: int) -> str:
+    return {1: "mono", 2: "stereo"}.get(n, f"{n}c")
+
+
+def _export_target(job: FileJob, settings: Settings, out_path: str, chains: dict[int, str], tplan,
+                   on_time, cancel, control) -> None:
+    """Write *job* in the target format of *tplan* (transcode.OutputPlan)."""
+    assert job.info is not None
+    info = job.info
+    audio = {s.type_index: s for s in info.audio_streams}
+    tmp = str(Path(out_path).with_name(f".{Path(out_path).stem}.partial{Path(out_path).suffix}"))
+    placed = [p for p in job.programs if p.key in tplan.placed]
+    frags, labels = input_graph(placed, audio, tag="i_")
+    graph = list(frags)
+    uses = {k: sum(1 for t in tplan.tracks if t.programme == k) for k in tplan.placed}
+    pool: dict[int, list[str]] = {}
+    for p in placed:
+        q = f"[q{p.key}]"
+        graph.append(f"{labels[p.key]}{chains.get(p.key) or 'anull'}{q}")
+        n = uses[p.key]
+        if n == 1:
+            pool[p.key] = [q]
+        else:
+            outs = [f"[q{p.key}_{j}]" for j in range(n)]
+            graph.append(f"{q}asplit={n}{''.join(outs)}")
+            pool[p.key] = outs
+    samples = int(round((info.duration or 0) * tplan.sample_rate))
+    track_labels: list[str] = []
+    prog_by_key = {p.key: p for p in placed}
+    for i, t in enumerate(tplan.tracks):
+        lbl = f"[t{i}]"
+        if t.programme is None:
+            graph.append(f"anullsrc=r={tplan.sample_rate}:cl={_layout_name(t.width)},atrim=end_sample={samples}{lbl}")
+        else:
+            src = pool[t.programme].pop(0)
+            p = prog_by_key[t.programme]
+            if t.channels == list(range(p.channels)) and t.width == p.channels:
+                graph.append(f"{src}anull{lbl}")
+            else:
+                chans = t.channels + [t.channels[-1]] * (t.width - len(t.channels))
+                mapping = "|".join(f"c{o}=c{c}" for o, c in enumerate(chans))
+                graph.append(f"{src}pan={_layout_name(t.width)}|{mapping}{lbl}")
+        track_labels.append(lbl)
+    args = ["-y", "-i", info.path]
+    if tplan.tracks:
+        args += ["-filter_complex", ";".join(graph)]
+    if tplan.video_index is not None:
+        args += ["-map", f"0:{tplan.video_index}"]
+        if tplan.video_copy:
+            args += ["-c:v", "copy"]
+        else:
+            if tplan.video_filter:
+                args += ["-filter:v", tplan.video_filter]
+            args += tplan.video_args
+    for lbl in track_labels:
+        args += ["-map", lbl]
+    if track_labels:
+        args += tplan.audio_args
+    if tplan.timecode:
+        args += ["-timecode", tplan.timecode]
+    args += ["-map_metadata", "0", "-map_chapters", "-1", "-max_muxing_queue_size", "4096"]
+    if tplan.extension in (".wav", ".bwf"):
+        args += ["-rf64", "auto"]
+    args.append(tmp)
+    try:
+        run_ffmpeg(args, on_time=on_time, cancel=cancel, control=control)
+        os.replace(tmp, out_path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _export_once(job: FileJob, settings: Settings, out_path: str, on_time, cancel, control=None) -> None:
     assert job.info is not None
     info = job.info
     audio = {s.type_index: s for s in info.audio_streams}
@@ -338,7 +423,7 @@ def _export_once(job: FileJob, settings: Settings, out_path: str, on_time, cance
         args += ["-rf64", "auto", "-write_bext", "1"]
     args.append(tmp)
     try:
-        run_ffmpeg(args, on_time=on_time, cancel=cancel)
+        run_ffmpeg(args, on_time=on_time, cancel=cancel, control=control)
         os.replace(tmp, out_path)
     finally:
         if os.path.exists(tmp):
@@ -349,18 +434,28 @@ def _export_once(job: FileJob, settings: Settings, out_path: str, on_time, cance
 
 
 def export(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = None,
-           cancel: Optional[threading.Event] = None, max_passes: int = 4) -> FileJob:
-    """Process *job* (already analysed) and write a conformed copy in the same format."""
+           cancel: Optional[threading.Event] = None, max_passes: int = 4, target=None,
+           control=None) -> FileJob:
+    """Process *job* (already analysed) and write a conformed copy.
+
+    The copy has the source's own format, or - with *target* (a format profile) - that
+    profile's format (see :mod:`transcode`)."""
     if job.info is None or not job.before:
         analyze(job, settings, progress, cancel)
     assert job.info is not None
     info = job.info
     if not job.programs:
         job.programs = build_programs(info.audio_streams, settings.pairing)
-    keys = [p.key for p in job.programs]
-    rates = {p.key: p.sample_rate for p in job.programs}
+    tplan = None
+    if target is not None:
+        from .transcode import plan_output
+        tplan = plan_output(info, job.programs, target, job.video_scan)
+    keys = [p.key for p in job.programs if tplan is None or p.key in tplan.placed]
+    rates = {p.key: (tplan.sample_rate if tplan else p.sample_rate) for p in job.programs}
+    pre = {p.key: (f"aresample={tplan.sample_rate}" if tplan and p.sample_rate and p.sample_rate != tplan.sample_rate
+                   else "") for p in job.programs}
     dur = info.duration or 0.0
-    job.notes = []
+    job.notes = list(tplan.notes) if tplan else []
     job.plans = {}
     for k in keys:
         plan, notes = initial_plan(job.before[k], settings)
@@ -378,12 +473,12 @@ def export(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = No
             todo = {k: p for k, p in job.plans.items() if p.limiter}
             if not todo:
                 break
-            chains = {k: build_chain(rates[k], p, settings) for k, p in todo.items()}
+            chains = {k: _join_chain(pre[k], build_chain(rates[k], p, settings)) for k, p in todo.items()}
             res = measure_programs(
                 job, settings, chains, only=list(todo),
                 on_progress=lambda f, it=it: report(
                     CALIBRATION_SHARE * (it + f) / CALIBRATION_PASSES, f"Calibrating limiter (pass {it + 1})"),
-                cancel=cancel,
+                cancel=cancel, control=control,
             )
             changed = False
             for k, r in res.items():
@@ -393,8 +488,9 @@ def export(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = No
                 break
 
     # 2) Export, verify, and correct (lossy codecs may overshoot the true-peak ceiling).
-    out_path = output_path_for(job.path, settings)
+    out_path = output_path_for(job.path, settings, tplan.extension if tplan else None)
     job.output_path = out_path
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     base = CALIBRATION_SHARE if any(p.limiter for p in job.plans.values()) else 0.0
     span = (1.0 - base) / (max_passes + 1)  # +1 for a possible "restore best pass" export
     history: dict[int, list[tuple[float, float, float]]] = {k: [] for k in keys}
@@ -408,11 +504,18 @@ def export(job: FileJob, settings: Settings, progress: Optional[ProgressFn] = No
             if dur:
                 report(lo + span * 0.6 * min(1.0, t / dur), f"{label} (pass {p + 1})")
 
-        _export_once(job, settings, out_path, on_time, cancel)
+        if tplan is None:
+            _export_once(job, settings, out_path, on_time, cancel, control)
+            progs, out_info = None, None
+        else:
+            chains = {k: _join_chain(pre[k], build_chain(rates[k], job.plans[k], settings)) for k in keys}
+            _export_target(job, settings, out_path, chains, tplan, on_time, cancel, control)
+            out_info = probe(out_path, cancel=cancel, control=control)
+            progs = tplan.output_programs(job.programs)
         job.after = measure_programs(
             job, settings, {}, path=out_path,
             on_progress=lambda f: report(lo + span * (0.6 + 0.4 * f), f"Verifying (pass {p + 1})"),
-            cancel=cancel,
+            cancel=cancel, programs=progs, audio_info=out_info, control=control,
         )
 
     for plan in job.plans.values():

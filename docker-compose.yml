@@ -20,6 +20,8 @@ services:
       - ./bfc-data:/data
       # Watch folders. Read-only is enough: files are never modified, moved or locked.
       - /srv/media/incoming:/watch:ro
+      # Exported (loudness-conformed / converted) copies, if a watch folder exports - outside /watch
+      - /srv/media/conformed:/output
       # - nas-incoming:/watch/nas:ro
 
 # A network share mounted by Docker itself (SMB/CIFS). "serverino" keeps file identities stable,

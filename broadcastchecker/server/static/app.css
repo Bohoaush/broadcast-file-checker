@@ -206,6 +206,9 @@ table.files { width: 100%; border-collapse: collapse; }
 .folder-row { display: grid; grid-template-columns: 1fr 240px auto auto auto; gap: 10px; align-items: center; margin: 8px 0; }
 .folder-row label { display: flex; align-items: center; gap: 6px; white-space: nowrap; color: var(--muted); }
 .folder-state { font-size: 12px; grid-column: 1 / -1; margin-top: -4px; }
+.export-row { grid-column: 1 / -1; display: grid; grid-template-columns: auto 240px 260px 1fr; gap: 10px; align-items: center; }
+.folder-row { padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.folder-row:last-child { border-bottom: 0; }
 .folder-state.bad { color: var(--fail); }
 .folder-state.ok { color: var(--muted); }
 .form-actions { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 10px; }
@@ -279,7 +282,7 @@ details.peaks summary { cursor: pointer; color: var(--muted); padding: 6px 14px;
   .files tr { padding: 10px 12px; border-bottom: 1px solid var(--line); }
   .files td { border: 0; padding: 2px 0; text-align: left !important; }
   .files .c-media, .files td.c-time:empty { display: none; }
-  .folder-row { grid-template-columns: 1fr; }
+  .folder-row, .export-row { grid-template-columns: 1fr; }
   .toolbar input[type=search] { max-width: none; margin-left: 0; }
   .counts { order: 3; flex-basis: 100%; }
 }

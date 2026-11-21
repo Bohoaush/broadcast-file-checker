@@ -31,11 +31,12 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .. import __version__
-from ..check import run_check
+from ..check import export_file, run_check
 from ..ffmpeg import Cancelled, FFmpegError, ProcessControl
-from ..processing import FileJob
+from ..processing import MODE_BOTH, FileJob
 from ..profiles import ProfileSet
 from ..report import job_dict, text_report
+from ..transcode import is_format_profile
 from .config import ServiceConfig, WatchFolder, load_config, save_config
 from .store import (CANCELLED, DONE, ERROR, MISSING, QUEUED, RUNNING, WAITING, Record, Store)
 
@@ -332,6 +333,7 @@ class Service:
         r.status = status
         r.stage, r.progress, r.error = "", 0.0, ""
         r.verdict = r.summary = r.loudness = ""
+        r.export_status = r.output_verdict = r.output_summary = r.export_error = ""
         r.result = None
         r.checked_size = r.checked_mtime_ns = -1
 
@@ -397,6 +399,24 @@ class Service:
         self._event("info", f"Queued again: {r.name}", r)
         return True
 
+    def request_export(self, rid: int) -> bool:
+        """Check the file again and write a conformed copy (with its folder's export settings)."""
+        with self.cond:
+            r = self.records.get(rid)
+            if r is None or r.status == MISSING or rid in self.active:
+                return False
+            wf = self._folder(r.folder)
+            if wf is None or not wf.export_dir:
+                raise ValueError("set an export folder for this watch folder first (Settings)")
+            r.export_requested = True
+            self._queue(r, front=True)
+            self._save(r)
+        self._event("info", f"Export requested: {r.name}", r)
+        return True
+
+    def _folder(self, path: str) -> Optional[WatchFolder]:
+        return next((f for f in self.config.folders if f.path == path), None)
+
     def forget(self, rid: int) -> bool:
         with self.cond:
             r = self.records.get(rid)
@@ -434,6 +454,7 @@ class Service:
     def update_config(self, data: Any) -> ServiceConfig:
         c = ServiceConfig.from_dict(data)
         unknown = [f.profile for f in c.folders if self.profiles.get(f.profile) is None]
+        unknown += [f.export_format for f in c.folders if f.export_format and self.profiles.get(f.export_format) is None]
         if unknown:
             raise ValueError(f"unknown profile(s): {', '.join(sorted(set(unknown)))}")
         with self.cond:
@@ -485,8 +506,11 @@ class Service:
                 r.status, r.stage, r.progress, r.error = RUNNING, "Starting", 0.0, ""
                 r.started_at, r.finished_at, r.active_seconds = time.time(), 0.0, 0.0
                 path, profile_id, sig = r.path, r.profile, (r.size, r.mtime_ns)
+                wf = self._folder(r.folder)
+                export_rule = (wf.export, wf.export_format, wf.export_dir, wf.path) if wf else ("off", "", "", "")
+                requested = r.export_requested
                 self._save(r)
-            self._process(r.id, run, path, profile_id, sig)
+            self._process(r.id, run, path, profile_id, sig, export_rule, requested)
 
     def _progress(self, rid: int, run: Run, frac: float, text: str) -> None:
         with self.lock:
@@ -502,10 +526,12 @@ class Service:
             r.stage = text
             self.version += 1  # progress is not persisted, only shown
 
-    def _process(self, rid: int, run: Run, path: str, profile_id: str, sig: tuple[int, int]) -> None:
+    def _process(self, rid: int, run: Run, path: str, profile_id: str, sig: tuple[int, int],
+                 export_rule: tuple[str, str, str, str] = ("off", "", "", ""), requested: bool = False) -> None:
         profile = self.profiles.get(profile_id)
         job = FileJob(path)
-        error = ""
+        error = export_error = ""
+        exported = False
         ok = False
         try:
             if profile is None:
@@ -513,9 +539,17 @@ class Service:
             settings = profile.settings()
             run_check(job, profile, settings, progress=lambda f, t: self._progress(rid, run, f, t),
                       cancel=run.cancel, control=run.control, read_limit_mbps=self.config.read_limit_mbps)
+            mode, fmt, out_dir, folder = export_rule
+            verdict = job.format_report.verdict if job.format_report is not None else "pass"
+            if out_dir and (requested or mode == "always" or (mode == "failed" and verdict == "fail")):
+                try:
+                    self._export(job, run, rid, profile, fmt, out_dir, folder)
+                    exported = True
+                except FFmpegError as e:
+                    export_error = str(e)
             ok = True
         except Cancelled:
-            pass
+            ok = False
         except FFmpegError as e:
             error = str(e)
         except Exception as e:  # noqa: BLE001 - keep the worker alive, show the problem
@@ -539,6 +573,13 @@ class Service:
                 if ok and result is not None:
                     self._apply_result(r, job, result, sig)
                     r.status, r.stage, r.progress = DONE, "", 1.0
+                    r.export_requested = False
+                    r.export_error = export_error.strip()
+                    r.export_status = "done" if exported else ("error" if export_error else "")
+                    r.output_path = job.output_path if exported else ""
+                    orep = job.output_report
+                    r.output_verdict = orep.verdict if exported and orep is not None else ""
+                    r.output_summary = orep.summary() if exported and orep is not None else ""
                 elif error:
                     if not os.path.exists(r.path) and run.reason == "":
                         # the file went away mid-read; the next scan sorts out a rename
@@ -552,8 +593,29 @@ class Service:
             self._event("fail" if r.verdict == "fail" else "info",
                         f"Checked: {r.name} - {_VERDICT.get(r.verdict, r.verdict)}"
                         + (f" ({r.summary})" if r.verdict != "pass" else ""), r)
+            if exported:
+                self._event("fail" if r.output_verdict == "fail" else "info",
+                            f"Exported: {r.output_path} - output {_VERDICT.get(r.output_verdict, 'written')}"
+                            + (f" ({r.output_summary})" if r.output_verdict not in ("pass", "") else ""), r)
+            elif export_error:
+                self._event("error", f"Export failed: {r.name} - {export_error.splitlines()[0][:200]}", r)
         elif error and r.status == ERROR:
             self._event("error", f"Error: {r.name} - {error.splitlines()[0][:200]}", r)
+
+    def _export(self, job: FileJob, run: Run, rid: int, profile, fmt: str, out_dir: str, folder: str) -> None:
+        target = self.profiles.get(fmt) if fmt else None
+        if fmt and target is None:
+            raise FFmpegError(f"unknown export format '{fmt}' - check the watch folder settings")
+        s = (target or profile).settings()
+        s.mode = MODE_BOTH
+        try:
+            rel = os.path.relpath(os.path.dirname(job.path), folder)
+        except ValueError:
+            rel = "."
+        s.output_dir = os.path.normpath(os.path.join(out_dir, rel)) if not rel.startswith("..") else out_dir
+        s.suffix, s.overwrite = "", True
+        export_file(job, s, target, progress=lambda f, t: self._progress(rid, run, f, t),
+                    cancel=run.cancel, control=run.control, check_profile=profile)
 
     def _result(self, job: FileJob, profile, settings) -> dict:
         d = _clean(job_dict(job, settings))
@@ -681,10 +743,12 @@ class Service:
                 "workers": self.config.workers, "read_limit_mbps": self.config.read_limit_mbps,
                 "last_scan": self.last_scan, "counts": counts, "files": files,
                 "folders": [{"path": wf.path, "profile": wf.profile, "enabled": wf.enabled,
+                             "export": wf.export, "export_format": wf.export_format, "export_dir": wf.export_dir,
                              **self.folder_status.get(wf.path, {"ok": True, "files": 0, "error": ""})}
                             for wf in self.config.folders],
                 "events": list(self.events)[:100],
                 "profile_names": {p.id: p.name for p in self.profiles.all()},
+                "format_profiles": [p.id for p in self.profiles.all() if is_format_profile(p)],
                 "profiles_error": self.profiles.error,
             }
 

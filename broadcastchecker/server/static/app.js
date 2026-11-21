@@ -205,6 +205,9 @@ function rowHtml(f) {
   let result = "";
   if (f.status === "done") {
     result = `<span class="badge ${f.verdict}">${VERDICT[f.verdict] || "Done"}</span>`;
+    if (f.export_status === "done")
+      result += ` <span class="badge ${f.output_verdict === "fail" ? "fail" : "idle"}" title="${esc(f.output_path)}">→ exported${f.output_verdict === "fail" ? ", output fails" : ""}</span>`;
+    else if (f.export_status === "error") result += ` <span class="badge fail" title="${esc(f.export_error)}">export failed</span>`;
     if (f.verdict !== "pass" && f.summary) result += `<div class="summary">${esc(f.summary)}</div>`;
   } else if (f.status === "error") {
     result = `<span class="badge fail">Error</span><div class="summary">${esc((f.error || "").split("\n")[0])}</div>`;
@@ -341,6 +344,11 @@ function drawDetail(d) {
     actions.push(`<button class="btn ghost small" data-act="cancel" data-id="${d.id}">Cancel check</button>`);
   if (["done", "error", "cancelled"].includes(d.status))
     actions.push(`<button class="btn ghost small" data-act="recheck" data-id="${d.id}">Check again</button>`);
+  const wf = (state.folders || []).find((x) => x.path === d.folder);
+  if (wf && wf.export_dir && ["done", "error", "cancelled"].includes(d.status)) {
+    const fmt = wf.export_format ? (state.profile_names[wf.export_format] || wf.export_format) : "the source format";
+    actions.push(`<button class="btn ghost small" data-act="export" data-id="${d.id}" title="Check again and write a loudness-conformed copy in ${esc(fmt)} to ${esc(wf.export_dir)}">Export conformed</button>`);
+  }
   if (res) {
     actions.push(`<a class="btn ghost small" href="/api/files/${d.id}/report.txt">TXT report</a>`);
     actions.push(`<a class="btn ghost small" href="/api/files/${d.id}/report.json">JSON</a>`);
@@ -359,6 +367,7 @@ function drawDetail(d) {
   let html = head;
   if (d.status === "error" && d.error) html += `<div class="section"><h3>Error</h3><pre class="err">${esc(d.error)}</pre></div>`;
   if (res) {
+    html += exportHtml(d, res);
     if (res.format_check) html += checksHtml(res.format_check);
     if (res.programmes && res.programmes.length) html += loudnessHtml(res, d);
     html += mediaHtml(res);
@@ -366,6 +375,32 @@ function drawDetail(d) {
   $("#d-body").innerHTML = html;
   if (d.status === "running") updateDrawerProgress(Object.assign({}, d, state.files.find((x) => x.id === d.id)));
   if (res && d.has_curves) loadGraph(d.id, null, res);
+}
+
+function exportHtml(d, res) {
+  if (d.export_status === "error")
+    return `<div class="section"><h3>Export</h3><pre class="err">${esc(d.export_error)}</pre></div>`;
+  if (d.export_status !== "done") return "";
+  const out = (res.programmes || []).filter((p) => p.output && !p.silent);
+  const rows = out.map((p) => `<tr class="${p.output_conforms ? "" : "bad"}"><td>${esc(p.programme)}</td>
+    <td class="num">${db(p.output.integrated, "LUFS")}</td><td class="num">${db(p.output.true_peak, "dBTP")}</td>
+    <td>${esc(p.processing || "")}</td></tr>`).join("");
+  const notes = (res.notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
+  const oc = res.output_format_check;
+  let verdict = "";
+  if (oc) {
+    const label = { pass: "passes", warn: "passes with warnings", fail: "fails" }[oc.verdict] || oc.verdict;
+    verdict = `<div style="margin-top:8px"><span class="badge ${oc.verdict}">The copy ${label} ${esc(oc.profile_name)}</span>
+      ${oc.verdict !== "pass" ? `<div class="summary">${esc(oc.summary)}</div>` : ""}</div>`;
+  }
+  let html = `<div class="section"><h3>Exported copy <span class="right hint">${res.passes || 1} pass${res.passes > 1 ? "es" : ""}</span></h3>
+    <div class="pad"><div class="mono">${esc(d.output_path)}</div>${verdict}${notes ? `<ul class="hint">${notes}</ul>` : ""}</div>
+    ${rows ? `<table class="kv"><tr><th>Programme</th><th>Integrated</th><th>True peak</th><th>Processing</th></tr>${rows}</table>` : ""}`;
+  if (oc) {
+    html += `<details class="peaks" ${oc.verdict !== "pass" ? "open" : ""}><summary>Format check of the copy (${oc.items.length} checks)</summary>
+      ${checksHtml(oc).replace('<div class="section">', "<div>")}</details>`;
+  }
+  return html + "</div>";
 }
 
 const MARK = { pass: "✓", fail: "✕", warn: "!", info: "i", skip: "–" };
@@ -654,6 +689,11 @@ function renderSettings(force = false) {
   }
 }
 
+function formatOptions(selected) {
+  const ids = (state && state.format_profiles) || [];
+  return ids.map((id) => `<option value="${esc(id)}" ${id === selected ? "selected" : ""}>${esc(state.profile_names[id] || id)}</option>`).join("");
+}
+
 function folderRow(f, i) {
   return `<div class="folder-row" data-i="${i}">
     <input name="path" value="${esc(f.path)}" placeholder="/watch/incoming" aria-label="Folder path">
@@ -662,6 +702,18 @@ function folderRow(f, i) {
     <label><input type="checkbox" name="enabled" ${f.enabled ? "checked" : ""}> enabled</label>
     <button type="button" class="icon-btn danger" data-remove-folder="${i}" title="Remove">✕</button>
     <div class="folder-state ok"></div>
+    <div class="export-row">
+      <span class="hint">Conformed copies:</span>
+      <select name="export" aria-label="Export">
+        <option value="off" ${f.export === "off" || !f.export ? "selected" : ""}>Don't export</option>
+        <option value="failed" ${f.export === "failed" ? "selected" : ""}>Export when the check fails</option>
+        <option value="always" ${f.export === "always" ? "selected" : ""}>Export every file</option>
+      </select>
+      <select name="export_format" aria-label="Export format" title="Format of the exported files">
+        <option value="">Same format as the source</option>${formatOptions(f.export_format)}
+      </select>
+      <input name="export_dir" value="${esc(f.export_dir || "")}" placeholder="/output (outside the watch folders)" aria-label="Export folder">
+    </div>
   </div>`;
 }
 
@@ -672,6 +724,9 @@ function collectSettings() {
     profile: row.querySelector("[name=profile]").value,
     recursive: row.querySelector("[name=recursive]").checked,
     enabled: row.querySelector("[name=enabled]").checked,
+    export: row.querySelector("[name=export]").value,
+    export_format: row.querySelector("[name=export_format]").value,
+    export_dir: row.querySelector("[name=export_dir]").value.trim(),
   })).filter((f) => f.path);
   const num = (k) => form.elements[k].value === "" ? null : Number(form.elements[k].value);
   return {
@@ -701,7 +756,7 @@ $("#add-folder").addEventListener("click", () => {
   settingsDirty = true;
   const wrap = $("#folders");
   if (!$(".folder-row", wrap)) wrap.innerHTML = "";
-  wrap.insertAdjacentHTML("beforeend", folderRow({ path: "", profile: Object.keys(state.profile_names)[0], recursive: true, enabled: true }, wrap.children.length));
+  wrap.insertAdjacentHTML("beforeend", folderRow({ path: "", profile: Object.keys(state.profile_names)[0], recursive: true, enabled: true, export: "off", export_format: "", export_dir: "" }, wrap.children.length));
   wrap.lastElementChild.querySelector("input").focus();
 });
 $("#settings-form").addEventListener("submit", async (e) => {

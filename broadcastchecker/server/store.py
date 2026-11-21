@@ -49,6 +49,12 @@ class Record:
     checked_size: int = -1  # file signature the result belongs to
     checked_mtime_ns: int = -1
     report: str = ""  # path of the TXT report (the JSON report has the same stem)
+    export_requested: bool = False  # export at the next check, whatever the folder's rule says
+    export_status: str = ""  # "", done, error
+    output_path: str = ""
+    output_verdict: str = ""  # format check of the exported file (pass / warn / fail)
+    output_summary: str = ""
+    export_error: str = ""
     result: Optional[dict] = field(default=None, repr=False)
 
     @property

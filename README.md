@@ -45,6 +45,27 @@ What is checked, and how:
   once instead of once per track pair. For 8-track XDCAM this runs at about 40× real time on one core,
   faster than a gigabit link can deliver the file.
 
+## Conformed copies in a target format
+
+Loudness-conformed copies can be written in the **source's own format** (only the audio changes, the
+rest is copied) or in **any format profile**, e.g. XDCAM HD422 1080i50 from an MP4, MOV or MKV:
+
+- **Video** is stream-copied when it already meets the profile. Otherwise it is converted:
+  - scan and field order: progressive is interlaced to top field first, so 50p becomes 25i with
+    the motion of every frame kept; interlaced sources are deinterlaced first when needed
+    (bwdif);
+  - frame rate and size (scaled, pillarboxed or letterboxed to keep the picture's aspect ratio);
+  - pixel format and aspect ratio.
+
+  MPEG-2 4:2:2 is then encoded with XDCAM HD422 settings (50 Mb/s CBR, long GOP 12, interlaced
+  DCT and motion for 1080i). Only LGPL filters are used, so this works with the bundled FFmpeg.
+- **Audio** programmes are laid out on the profile's tracks in order: a stereo programme on tracks
+  1+2, a 5.1 programme on tracks 1–6. The remaining tracks are filled with digital silence. Audio is
+  resampled to the profile's rate and encoded as its codec, and the loudness processing is applied
+  on the way.
+- **Container, file extension and start time code** follow the profile (the source time code is kept).
+- **Every copy is checked again** against the target profile, and the result is shown with the export.
+
 ## Watch folder service (Docker, web interface)
 
 ```bash
@@ -66,6 +87,10 @@ How it behaves:
   result follows the file, and its reports are re-issued under the new name.
 - **A file that changes while it is checked** is cancelled and checked again once it is stable.
   A file that disappears is cancelled. If it comes back (e.g. a share is remounted), its result is restored.
+- **Conformed copies** can be exported automatically per watch folder: *when the check fails*
+  or *for every file*. Each folder has its own output format (source format or a profile) and
+  export folder; sub-folders are mirrored, and the export folder must be outside the watch
+  folders. *Export conformed* in a file's details does it on request.
 - **Cancel** any single check (✕). It stays cancelled until you click *Check again* or the file changes.
 - **Pause all** suspends every running check at once, so they stop reading and the network is free
   for other work. No new checks start until **Resume all**. Suspended checks then continue where they
@@ -104,8 +129,9 @@ check is restarted from the beginning on resume.
    you can still change. *None* measures loudness only.
 3. Drop files onto the window. They are checked right away (several in parallel). The *Format*
    column shows the result. The details pane below lists every check.
-4. Optionally export loudness-conformed copies: choose the processing mode and output, then
-   **Export conformed files**.
+4. Optionally export loudness-conformed copies. Choose the processing mode, the output **format**
+   (*Same as source* or a profile such as XDCAM HD422 1080i50) and the folder, then click
+   **Export conformed files**. Copies in a profile's format are checked against it afterwards.
 5. **Save report…** writes TXT, CSV or JSON reports (with the format check).
 
 Output files are named `<name>_r128.<ext>`, next to the source file unless you choose an output folder.
@@ -115,13 +141,14 @@ Source files are never overwritten.
 
 ```
 BroadcastFileChecker --cli FILES... [--profile ID|none] [--profiles-file JSON] [--list-profiles]
-                     [--read-limit MBIT] [-e] [-m both|loudness|limit] [-t -23] [-p -3]
+                     [--read-limit MBIT] [-e] [-f same|PROFILE] [-m both|loudness|limit] [-t -23] [-p -3]
                      [-o OUTDIR] [-s _r128] [-y] [--no-clip] [--dual-mono]
                      [--pairing auto|pairs|streams] [-r report.json]
                      [--peak-log peaks.csv] [--loudness-log loudness.csv] [--graph GRAPH_DIR]
 ```
 
-Without `-e` it only checks. `-t`/`-p`/`--tolerance` override the profile's loudness target.
+Without `-e` it only checks. With `-e -f xdcam-hd422-1080i50` the copies are written as XDCAM HD422;
+the copy's check then decides the exit code. `-t`/`-p`/`--tolerance` override the profile's loudness target.
 The exit code is 0 when every file passes, 3 when something fails (format or loudness), and 1 on errors.
 
 ## Loudness meter and normaliser
@@ -171,8 +198,8 @@ The exit code is 0 when every file passes, 3 when something fails (format or lou
   
   The limiter runs on a 4× oversampled signal (2× for 88.2/96 kHz). With *hard-clip residual overs*
   on, anything that gets past the limiter is hard-clipped at the ceiling.
-- **Same format out**: same container and audio codec, bitrate, sample rate, channel layout and
-  bit depth. Video, subtitles, chapters, metadata, languages and dispositions are copied untouched.
+- **Same format out** (unless a target format is chosen, see above): same container and audio
+  codec, bitrate, sample rate, channel layout and bit depth. Video, subtitles, chapters, metadata, languages and dispositions are copied untouched.
   Streams that need no change are stream-copied rather than re-encoded.
 - **Verified output**: every export is measured again. If a lossy encoder (AAC, MP3, AC-3, …)
   pushes the true peak over the ceiling or moves the loudness, the app corrects and re-exports

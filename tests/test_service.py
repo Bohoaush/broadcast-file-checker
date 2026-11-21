@@ -239,3 +239,45 @@ def test_web_api(web, xdcam_file):
     code, body = call(base + "/api/config", "PUT", {"workers": 99})
     assert code == 400
     assert call(base + "/../../etc/passwd")[0] == 404
+
+
+# ---------------------------------------------------------------------------- exports
+
+def test_export_failed_files_in_target_format(env, tmp_path):
+    svc, watch = env
+    out = tmp_path / "exports"
+    cfg = svc.config.to_dict()
+    cfg["folders"][0].update(export="failed", export_format="xdcam-hd422-1080i50", export_dir=str(out))
+    svc.update_config(cfg)
+    (watch / "news").mkdir()
+    src = watch / "news" / "web.mp4"
+    from conftest import ff, NOISE
+    ff("-f", "lavfi", "-i", "testsrc2=s=1280x720:r=50:d=2", "-f", "lavfi", "-i", NOISE.format(d=2),
+       "-c:v", "mpeg4", "-c:a", "aac", "-ac", "2", "-shortest", str(src))
+    svc.scan_now()
+    r = wait_for(lambda: (x := rec(svc, "web.mp4")) and x.status == DONE and x, timeout=60)
+    assert r.verdict == "fail" and r.export_status == "done", r.export_error
+    assert r.output_path == str(out / "news" / "web.mxf")  # sub-folders mirrored, extension of the target
+    assert Path(r.output_path).is_file() and r.output_verdict == "pass", r.output_summary
+    assert r.result["output_format_check"]["verdict"] == "pass"
+    assert any("Exported:" in e["text"] for e in svc.events)
+
+
+def test_manual_export_and_validation(env, xdcam_file, tmp_path):
+    svc, watch = env
+    shutil.copy(xdcam_file, watch / "x.mxf")
+    svc.scan_now()
+    r = wait_for(lambda: (x := rec(svc, "x.mxf")) and x.status == DONE and x)
+    assert r.export_status == ""  # export is off by default
+    with pytest.raises(ValueError, match="export folder"):
+        svc.request_export(r.id)
+    cfg = svc.config.to_dict()
+    cfg["folders"][0].update(export="always", export_dir=str(watch / "out"))
+    with pytest.raises(ValueError, match="inside the watch folder"):
+        svc.update_config(cfg)
+    cfg["folders"][0].update(export="off", export_dir=str(tmp_path / "manual"))
+    svc.update_config(cfg)
+    assert svc.request_export(r.id)
+    wait_for(lambda: r.status == DONE and r.export_status == "done")
+    assert r.output_path == str(tmp_path / "manual" / "x.mxf") and not r.export_requested
+    assert r.output_verdict == "pass"  # same format, loudness conformed

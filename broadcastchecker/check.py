@@ -15,7 +15,7 @@ from .esscan import Mpeg2Scanner
 from .ffmpeg import FFmpegError, ProcessControl
 from .formatcheck import evaluate
 from .probe import probe
-from .processing import FileJob, ProgressFn, Settings
+from .processing import FileJob, ProgressFn, Settings, export
 from .profiles import Profile
 from .programs import build_programs, input_graph
 
@@ -76,4 +76,25 @@ def run_check(job: FileJob, profile: Optional[Profile], settings: Optional[Setti
         job.format_report = evaluate(job, profile, settings)
     if progress:
         progress(1.0, "Done")
+    return job
+
+
+def export_file(job: FileJob, settings: Settings, target: Optional[Profile] = None,
+                progress: Optional[ProgressFn] = None, cancel: Optional[threading.Event] = None,
+                control: Optional[ProcessControl] = None, check_profile: Optional[Profile] = None) -> FileJob:
+    """Write a loudness-conformed copy of *job* (checked or analysed before).
+
+    With *target* the copy is written in that profile's format, otherwise in the source's.
+    The copy is then checked against *target* (or *check_profile* for a same-format copy);
+    the result goes to ``job.output_report``.
+    """
+    job.output_report = None
+    export(job, settings, progress, cancel, target=target, control=control)
+    verify = target or check_profile
+    if verify is not None and job.output_path:
+        out = FileJob(job.output_path)
+        run_check(out, verify, settings,
+                  (lambda f, t: progress(f, "Verifying output format")) if progress else None,
+                  cancel=cancel, control=control)
+        job.output_report = out.format_report
     return job

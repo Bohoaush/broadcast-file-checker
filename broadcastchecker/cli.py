@@ -9,8 +9,8 @@ from pathlib import Path
 from . import __version__
 from .ffmpeg import FFmpegError
 from .programs import PAIRINGS
-from .check import run_check
-from .processing import MODE_BOTH, MODE_LIMIT, MODE_LOUDNESS, FileJob, Settings, export
+from .check import export_file, run_check
+from .processing import MODE_BOTH, MODE_LIMIT, MODE_LOUDNESS, FileJob, Settings
 from .profiles import DEFAULT_PROFILE_ID, ProfileSet
 from .report import job_timecode, text_report, write_loudness_log, write_peak_log, write_report
 
@@ -30,6 +30,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--read-limit", type=float, default=0.0, metavar="MBIT",
                    help="read files at most this fast (Mbit/s; default unlimited)")
     p.add_argument("-e", "--export", action="store_true", help="write loudness-conformed copies (default: only check)")
+    p.add_argument("-f", "--output-format", default="same", metavar="PROFILE",
+                   help="format of the exported copies: 'same' as the source (default) or a profile id, "
+                        "e.g. xdcam-hd422-1080i50 (video is converted where it doesn't match)")
     p.add_argument("-m", "--mode", choices=[MODE_BOTH, MODE_LOUDNESS, MODE_LIMIT], default=MODE_BOTH,
                    help="both = loudness + true-peak limiter (default), loudness = gain only, limit = limiter only")
     p.add_argument("-t", "--target", type=float, default=None,
@@ -93,6 +96,12 @@ def main(argv: list[str]) -> int:
         if profile is None:
             print(f"error: unknown profile '{a.profile}' (see --list-profiles)", file=sys.stderr)
             return 2
+    target = None
+    if a.output_format.lower() != "same":
+        target = profiles.get(a.output_format)
+        if target is None:
+            print(f"error: unknown output format '{a.output_format}' (see --list-profiles)", file=sys.stderr)
+            return 2
     s = profile.settings() if profile else Settings()
     s.mode, s.attack_ms, s.release_ms, s.clip = a.mode, a.attack, a.release, not a.no_clip
     s.output_dir, s.suffix, s.overwrite = a.output_dir, a.suffix, a.overwrite
@@ -116,8 +125,8 @@ def main(argv: list[str]) -> int:
         jobs.append(job)
         try:
             run_check(job, profile, s, prog, read_limit_mbps=a.read_limit)
-            if a.export and job.programs:
-                export(job, s, prog)
+            if a.export and (job.programs or target is not None):
+                export_file(job, s, target, prog, check_profile=profile)
         except FFmpegError as e:
             job.error = str(e)
             rc = 1
@@ -133,10 +142,15 @@ def main(argv: list[str]) -> int:
             ok = s.file_goals_met(job.after) if (a.export and job.after) else s.file_conforms(job.before)
         else:
             ok = True
+        if job.output_report is not None and any(i.status == "fail" and i.category != "loudness"
+                                                 for i in job.output_report.items):
+            ok = False
         if job.format_report is not None:
             # with --export, loudness is judged on the output; the format check covers everything else
             fr = job.format_report
-            failed = [i for i in fr.items if i.status == "fail" and not (a.export and i.category == "loudness")]
+            # an export in another format replaces the source: then the output's check counts
+            failed = [] if (a.export and target is not None and job.output_report is not None) else \
+                [i for i in fr.items if i.status == "fail" and not (a.export and i.category == "loudness")]
             ok = ok and not failed
         if not ok:
             rc = rc or 3

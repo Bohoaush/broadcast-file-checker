@@ -154,6 +154,9 @@ def text_report(job: FileJob, settings: Settings) -> str:
             out += loudness_lines(job.after[k], settings, prog=prog, tc=tc)
     if job.output_path and job.after:
         out.append(f"  Output: {job.output_path}  ({job.passes} pass{'es' if job.passes != 1 else ''})")
+    if job.output_report is not None:
+        out += ["  Output " + line.lstrip() if n == 0 else line
+                for n, line in enumerate(format_lines(job.output_report))]
     for n in job.notes:
         out.append(f"  Note: {n}")
     return "\n".join(out)
@@ -234,6 +237,7 @@ def job_dict(job: FileJob, settings: Settings) -> dict:
         "passes": job.passes or None,
         "notes": job.notes,
         "format_check": job.format_report.to_dict() if job.format_report is not None else None,
+        "output_format_check": job.output_report.to_dict() if job.output_report is not None else None,
         "video_scan": job.video_scan.to_dict() if job.video_scan is not None else None,
         "streams": [{"index": s.index, "type": s.codec_type, "codec": s.codec_name, "description": s.describe(),
                      "language": s.language or None, "title": s.title or None} for s in info.streams] if info else [],

@@ -26,9 +26,10 @@ from .processing import (
 )
 from .programs import PAIRING_AUTO, PAIRINGS
 from .analysis import peak_events
-from .check import run_check
+from .check import export_file, run_check
 from .formatcheck import evaluate
 from .profiles import DEFAULT_PROFILE_ID, Profile, ProfileSet
+from .transcode import is_format_profile
 from .graph import GraphData, LoudnessGraph, render_png
 from .report import fmt_duration, job_timecode, text_report, write_loudness_log, write_peak_log, write_report
 
@@ -90,9 +91,11 @@ class WorkerSignals(QObject):
 
 class Task(QRunnable):
     def __init__(self, uid: int, job: FileJob, settings: Settings, kind: str,
-                 cancel: threading.Event, signals: WorkerSignals, profile: Optional[Profile] = None):
+                 cancel: threading.Event, signals: WorkerSignals, profile: Optional[Profile] = None,
+                 target: Optional[Profile] = None):
         super().__init__()
         self.uid, self.job, self.settings, self.kind, self.profile = uid, job, settings, kind, profile
+        self.target = target
         self.cancel, self.signals = cancel, signals
         self.setAutoDelete(True)
 
@@ -105,7 +108,7 @@ class Task(QRunnable):
             if self.kind == "analyze":
                 run_check(self.job, self.profile, self.settings, prog, self.cancel)
             else:
-                export(self.job, self.settings, prog, self.cancel)
+                export_file(self.job, self.settings, self.target, prog, self.cancel, check_profile=self.profile)
             self.signals.finished.emit(self.uid)
         except Cancelled:
             self.signals.failed.emit(self.uid, "Cancelled")
@@ -506,12 +509,22 @@ class MainWindow(QMainWindow):
         row.addWidget(self.out_dir)
         row.addWidget(b)
         of.addRow("Folder:", row)
+        self.out_format = QComboBox()
+        self.out_format.addItem("Same as source", "")
+        for pr in self.profiles.all():
+            if is_format_profile(pr):
+                self.out_format.addItem(pr.name, pr.id)
+        self.out_format.setToolTip(
+            "Format of the exported files.\nSame as source: only the audio is processed, everything else is copied.\n"
+            "A profile: the file is written in that format (container, video, audio tracks); video that already\n"
+            "matches is copied, otherwise it is converted. The output is then checked against the profile.")
+        of.addRow("Format:", self.out_format)
         self.suffix = QLineEdit()
         of.addRow("File name suffix:", self.suffix)
         self.overwrite = QCheckBox("Overwrite existing output files")
         of.addRow(self.overwrite)
-        note = QLabel("Exports keep the container, codec, bitrate, sample rate and channel layout. "
-                      "Video and other streams are copied untouched.")
+        note = QLabel("“Same as source” keeps the container, codecs and layout and copies the video. "
+                      "With a profile, the file is converted to that format where needed.")
         note.setWordWrap(True)
         note.setStyleSheet("color: palette(mid);")
         of.addRow(note)
@@ -562,6 +575,8 @@ class MainWindow(QMainWindow):
         self.suffix.setText(str(q.value("suffix", d.suffix)))
         self.overwrite.setChecked(q.value("overwrite", False) in (True, "true", "1"))
         self.mode_buttons.get(str(q.value("mode", d.mode)), self.mode_buttons[MODE_BOTH]).setChecked(True)
+        idx = self.out_format.findData(str(q.value("out_format", "")))
+        self.out_format.setCurrentIndex(max(0, idx))
         idx = self.profile_combo.findData(str(q.value("profile", DEFAULT_PROFILE_ID)))
         self.profile_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self._show_profile_desc()
@@ -583,7 +598,8 @@ class MainWindow(QMainWindow):
                      ("attack", s.attack_ms), ("release", s.release_ms), ("clip", s.clip),
                      ("dual_mono", s.dual_mono), ("pairing", s.pairing), ("out_dir", s.output_dir), ("suffix", s.suffix),
                      ("overwrite", s.overwrite), ("mode", s.mode), ("last_dir", self.last_dir),
-                     ("profile", self.profile_combo.currentData() or "")):
+                     ("profile", self.profile_combo.currentData() or ""),
+                     ("out_format", self.out_format.currentData() or "")):
             q.setValue(k, v)
         q.setValue("geometry", self.saveGeometry())
         q.setValue("settings_version", SETTINGS_VERSION)
@@ -721,6 +737,7 @@ class MainWindow(QMainWindow):
             return
         settings = self.settings()
         profile = self.current_profile()
+        target = self.profiles.get(self.out_format.currentData()) if kind == "export" else None
         for e in entries:
             if e.state in ("analyzing", "exporting") or (e.state == "queued" and e.status):
                 continue
@@ -730,7 +747,7 @@ class MainWindow(QMainWindow):
             if kind == "analyze":
                 e.analysis_key = self._analysis_key()
             self._render_entry(e)
-            self.pool.start(Task(e.uid, e.job, settings, kind, self.cancel, self.signals, profile))
+            self.pool.start(Task(e.uid, e.job, settings, kind, self.cancel, self.signals, profile, target))
         self._update_actions()
 
     def _on_progress(self, uid: int, frac: float, text: str) -> None:
@@ -883,6 +900,9 @@ class MainWindow(QMainWindow):
                 ok = s.file_goals_met(results)
                 full = s.file_conforms(results)
                 text = ("Exported ✓" if full else "Exported ✓ (mode goal met)") if ok else "Exported – check notes"
+                orep = job.output_report
+                if orep is not None and any(i.status == "fail" and i.category != "loudness" for i in orep.items):
+                    ok, text = False, "Exported – output format check failed"
             else:
                 ok = s.file_conforms(results)
                 if results and all(r.is_silent for r in results.values()):

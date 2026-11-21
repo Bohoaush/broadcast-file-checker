@@ -239,6 +239,7 @@ def measure_graph(
     dual_mono: Sequence[int] = (),
     on_progress: Optional[Callable[[float], None]] = None,
     cancel: Optional[threading.Event] = None,
+    control: Optional[ProcessControl] = None,
 ) -> dict[int, LoudnessResult]:
     """Measure arbitrary signals built from *path*.
 
@@ -282,7 +283,7 @@ def measure_graph(
 
         try:
             run_ffmpeg(["-i", path, "-filter_complex", graph, "-map", f"[o{k}]", "-f", "null", "-"],
-                       on_stderr_line=parser.feed, on_time=on_time, cancel=stop)
+                       on_stderr_line=parser.feed, on_time=on_time, cancel=stop, control=control)
         except BaseException:
             stop.set()
             raise

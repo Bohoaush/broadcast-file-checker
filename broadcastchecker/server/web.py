@@ -177,10 +177,11 @@ class Handler(BaseHTTPRequestHandler):
                 text = body if isinstance(body, str) else json.dumps(body)
                 svc.update_profiles(text)
                 return self._json({"ok": True})
-            m = re.fullmatch(r"/api/files/(\d+)/(cancel|recheck|forget)", path)
+            m = re.fullmatch(r"/api/files/(\d+)/(cancel|recheck|forget|export)", path)
             if m:
                 rid, action = int(m.group(1)), m.group(2)
-                ok = {"cancel": svc.cancel, "recheck": svc.recheck, "forget": svc.forget}[action](rid)
+                ok = {"cancel": svc.cancel, "recheck": svc.recheck, "forget": svc.forget,
+                      "export": svc.request_export}[action](rid)
                 return self._json({"ok": ok}, 200 if ok else 409)
             m = re.fullmatch(r"/api/files/(cancel|recheck)", path)  # several at once: {"ids": [..]}
             if m and isinstance(body, dict) and isinstance(body.get("ids"), list):
