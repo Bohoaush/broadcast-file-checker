@@ -128,6 +128,9 @@ def text_report(job: FileJob, settings: Settings) -> str:
         )
         for st in info.streams:
             out.append(f"  Stream {st.label()}")
+    fr = job.format_report
+    if fr is not None:
+        out += format_lines(fr)
     out.append(f"  {settings_line(settings)}")
     if job.before:
         verdict = "CONFORMS" if settings.file_conforms(job.before) else "DOES NOT CONFORM"
@@ -154,6 +157,25 @@ def text_report(job: FileJob, settings: Settings) -> str:
     for n in job.notes:
         out.append(f"  Note: {n}")
     return "\n".join(out)
+
+
+STATUS_MARK = {"pass": "OK  ", "fail": "FAIL", "warn": "WARN", "info": "    ", "skip": "SKIP"}
+
+
+def format_lines(fr, indent: str = "  ") -> list[str]:
+    """The format check as text: verdict, then one line per check."""
+    verdict = {"pass": "PASSED", "warn": "PASSED WITH WARNINGS", "fail": "FAILED"}[fr.verdict]
+    lines = [f"{indent}Format check ({fr.profile_name}): {verdict}"]
+    width = max((len(i.name) for i in fr.items), default=10)
+    cat = ""
+    for i in fr.items:
+        if i.category != cat:
+            cat = i.category
+            lines.append(f"{indent}  {cat.capitalize()}:")
+        exp = f"  (expected {i.expected})" if i.expected and i.status in ("fail", "warn") else ""
+        det = f"  - {i.detail}" if i.detail else ""
+        lines.append(f"{indent}    {STATUS_MARK.get(i.status, i.status)} {i.name:<{width}} : {i.actual}{exp}{det}")
+    return lines
 
 
 def _event_dicts(r: LoudnessResult, settings: Settings, prog: Program, tc: Optional[Timecode]) -> list[dict]:
@@ -211,12 +233,16 @@ def job_dict(job: FileJob, settings: Settings) -> dict:
         "output_conforms": settings.file_conforms(job.after) if job.after else None,
         "passes": job.passes or None,
         "notes": job.notes,
+        "format_check": job.format_report.to_dict() if job.format_report is not None else None,
+        "video_scan": job.video_scan.to_dict() if job.video_scan is not None else None,
+        "streams": [{"index": s.index, "type": s.codec_type, "codec": s.codec_name, "description": s.describe(),
+                     "language": s.language or None, "title": s.title or None} for s in info.streams] if info else [],
         "programmes": programmes,
     }
 
 
 CSV_FIELDS = [
-    "file", "file_conforms", "programme", "codec", "duration", "silent",
+    "file", "format_verdict", "format_problems", "file_conforms", "programme", "codec", "duration", "silent",
     "integrated_lufs", "lra_lu", "true_peak_dbtp", "true_peak_time", "true_peak_timecode", "peaks_over_ceiling",
     "sample_peak_dbfs", "max_momentary_lufs", "max_short_term_lufs", "conforms",
     "output_file", "out_integrated_lufs", "out_lra_lu", "out_true_peak_dbtp", "out_peaks_over_ceiling",
@@ -253,7 +279,10 @@ def write_report(jobs: Iterable[FileJob], settings: Settings, path: str) -> None
         for j in jobs:
             audio = {st.type_index: st for st in j.info.audio_streams} if j.info else {}
             if not j.programs:
-                w.writerow({"file": j.path, "error": j.error})
+                fr = j.format_report
+                w.writerow({"file": j.path, "error": j.error,
+                            "format_verdict": fr.verdict if fr is not None else "",
+                            "format_problems": fr.summary() if fr is not None else ""})
             fc = ("yes" if settings.file_conforms(j.after or j.before) else "no") if (j.after or j.before) else ""
             for prog in j.programs:
                 k = prog.key
@@ -267,6 +296,8 @@ def write_report(jobs: Iterable[FileJob], settings: Settings, path: str) -> None
                     "peaks_over_ceiling": len(peak_events(b, settings.true_peak)) if b else "",
                     "out_peaks_over_ceiling": len(peak_events(a, settings.true_peak)) if a else "",
                     "file": j.path, "file_conforms": fc, "programme": prog.label,
+                    "format_verdict": j.format_report.verdict if j.format_report is not None else "",
+                    "format_problems": j.format_report.summary() if j.format_report is not None else "",
                     "codec": st.codec_name if st else "",
                     "duration": f"{j.info.duration:.3f}" if j.info and j.info.duration else "",
                     "silent": ("yes" if b.is_silent else "no") if b else "",
@@ -283,7 +314,7 @@ def write_report(jobs: Iterable[FileJob], settings: Settings, path: str) -> None
                 })
         _write(path, buf.getvalue(), encoding="utf-8-sig", newline="")
     else:
-        head = [f"BroadcastFileChecker {__version__} - EBU R128 loudness report", settings_line(settings), ""]
+        head = [f"Broadcast File Checker {__version__} - QC report", settings_line(settings), ""]
         body = "\n\n".join(text_report(j, settings) for j in jobs)
         _write(path, "\n".join(head) + body + "\n", encoding="utf-8")
 

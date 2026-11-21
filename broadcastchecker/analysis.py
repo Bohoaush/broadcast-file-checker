@@ -5,12 +5,13 @@ import math
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from array import array
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Mapping, Optional, Sequence
 
-from .ffmpeg import Cancelled, run_ffmpeg
+from .ffmpeg import Cancelled, ProcessControl, run_ffmpeg
 
 SILENCE_FLOOR = -70.0  # ebur128 reports -70 LUFS when everything is gated out
 MAX_PARALLEL_MEASUREMENTS = 8  # ffmpeg processes measuring programmes of one file at a time
@@ -317,3 +318,75 @@ def measure_graph(
     if on_progress:
         on_progress(1.0)
     return results
+
+
+def measure_single(
+    path: str,
+    fragments: Sequence[str],
+    labels: Mapping[int, str],
+    duration: Optional[float] = None,
+    dual_mono: Sequence[int] = (),
+    on_progress: Optional[Callable[[float], None]] = None,
+    cancel: Optional[threading.Event] = None,
+    input_args: Sequence[str] = (),
+    extra_output: Sequence[str] = (),
+    stdout_sink: Optional[Callable[[bytes], None]] = None,
+    sink_progress: Optional[Callable[[], float]] = None,
+    control: Optional[ProcessControl] = None,
+) -> dict[int, LoudnessResult]:
+    """Measure several signals with one ffmpeg process that reads *path* only once.
+
+    This is the network-friendly counterpart of :func:`measure_graph`: all programmes are
+    measured in a single filter graph (one CPU core for the true-peak oversampling, which
+    is still faster than a gigabit link can deliver a 50 Mb/s file). A single graph keeps
+    ebur128's per-frame log lines intact; separate graphs in one process run in separate
+    threads and garble each other's lines.
+
+    *fragments* build labelled signals (see ``programs.input_graph``), *labels* maps result
+    keys to the label to measure. *extra_output* adds another output to the same process
+    (e.g. the video elementary stream copied to ``pipe:1`` for *stdout_sink*).
+    *sink_progress* reports progress (0..1) when nothing is measured (video only).
+    """
+    keys = list(labels)
+    args = [*input_args, "-i", path]
+    if keys:
+        graph = list(fragments) + [f"{labels[k]}{ebur128_filter(k, k in dual_mono)}[o{k}]" for k in keys]
+        args += ["-filter_complex", ";".join(graph)]
+        for k in keys:
+            args += ["-map", f"[o{k}]"]
+        args += ["-f", "null", "-"]
+    args += list(extra_output)
+    if not keys and not extra_output:
+        return {}
+    parser = _Parser(keys)
+    times = {k: 0.0 for k in keys}
+    last = [0.0]
+
+    def report(force: bool = False) -> None:
+        if not on_progress:
+            return
+        now = time.monotonic()
+        if not force and now - last[0] < 0.25:
+            return
+        last[0] = now
+        if keys and duration:
+            on_progress(min(1.0, min(times.values()) / duration))
+        elif sink_progress is not None:
+            on_progress(min(1.0, sink_progress()))
+
+    def feed(line: str) -> None:
+        r = parser.feed(line)
+        if r is not None:
+            times[r[0]] = r[1]
+        report()
+
+    sink = stdout_sink
+    if stdout_sink is not None and not keys:
+        def sink(chunk: bytes) -> None:  # noqa: F811 - progress from the sink when nothing is measured
+            stdout_sink(chunk)
+            report()
+
+    run_ffmpeg(args, on_stderr_line=feed, cancel=cancel, stdout_sink=sink, control=control)
+    if on_progress:
+        on_progress(1.0)
+    return parser.results

@@ -22,14 +22,18 @@ from PySide6.QtWidgets import (
 from . import __version__
 from .ffmpeg import Cancelled, FFmpegError, ffmpeg_path
 from .processing import (
-    MODE_BOTH, MODE_LIMIT, MODE_LOUDNESS, MODES, FileJob, Settings, analyze, export, fmt_db,
+    MODE_BOTH, MODE_LIMIT, MODE_LOUDNESS, MODES, FileJob, Settings, export, fmt_db,
 )
 from .programs import PAIRING_AUTO, PAIRINGS
 from .analysis import peak_events
+from .check import run_check
+from .formatcheck import evaluate
+from .profiles import DEFAULT_PROFILE_ID, Profile, ProfileSet
 from .graph import GraphData, LoudnessGraph, render_png
 from .report import fmt_duration, job_timecode, text_report, write_loudness_log, write_peak_log, write_report
 
 APP_NAME = "BroadcastFileChecker"
+DISPLAY_NAME = "Broadcast File Checker"
 
 MEDIA_EXTS = {
     ".wav", ".bwf", ".w64", ".rf64", ".aif", ".aiff", ".aifc", ".flac", ".alac", ".mp3", ".mp2", ".m4a", ".aac",
@@ -47,9 +51,9 @@ PRESETS = [
     ("Music streaming (−14 LUFS, −1 dBTP)", -14.0, -1.0),
 ]
 
-(COL_FILE, COL_STATUS, COL_I, COL_LRA, COL_TP, COL_OVERS, COL_SP, COL_MM, COL_MS, COL_OI, COL_OTP,
- COL_DUR, COL_AUDIO) = range(13)
-HEADERS = ["File", "Status", "Integrated", "LRA", "True peak", "Overs", "Sample peak",
+(COL_FILE, COL_STATUS, COL_FORMAT, COL_I, COL_LRA, COL_TP, COL_OVERS, COL_SP, COL_MM, COL_MS, COL_OI, COL_OTP,
+ COL_DUR, COL_AUDIO) = range(14)
+HEADERS = ["File", "Status", "Format", "Integrated", "LRA", "True peak", "Overs", "Sample peak",
            "Max M", "Max S", "Out integrated", "Out true peak", "Duration", "Audio"]
 SETTINGS_VERSION = 2  # 2: default true-peak ceiling changed from -1 to -3 dBTP
 
@@ -86,9 +90,9 @@ class WorkerSignals(QObject):
 
 class Task(QRunnable):
     def __init__(self, uid: int, job: FileJob, settings: Settings, kind: str,
-                 cancel: threading.Event, signals: WorkerSignals):
+                 cancel: threading.Event, signals: WorkerSignals, profile: Optional[Profile] = None):
         super().__init__()
-        self.uid, self.job, self.settings, self.kind = uid, job, settings, kind
+        self.uid, self.job, self.settings, self.kind, self.profile = uid, job, settings, kind, profile
         self.cancel, self.signals = cancel, signals
         self.setAutoDelete(True)
 
@@ -99,8 +103,7 @@ class Task(QRunnable):
         prog = lambda f, t: self.signals.progress.emit(self.uid, f, t)
         try:
             if self.kind == "analyze":
-                self.job.before, self.job.after, self.job.error = {}, {}, ""
-                analyze(self.job, self.settings, prog, self.cancel)
+                run_check(self.job, self.profile, self.settings, prog, self.cancel)
             else:
                 export(self.job, self.settings, prog, self.cancel)
             self.signals.finished.emit(self.uid)
@@ -155,10 +158,12 @@ class FileTree(QTreeWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} – EBU R128 loudness meter & normaliser")
+        self.setWindowTitle(f"{DISPLAY_NAME} – format, time code and EBU R128 loudness QC")
         self.setWindowIcon(app_icon())
-        self.resize(1280, 760)
+        self.resize(1360, 780)
         self.qs = QSettings(APP_NAME, APP_NAME)
+        # user profiles: profiles.json next to the settings file
+        self.profiles = ProfileSet(Path(self.qs.fileName()).parent / "profiles.json")
         self.entries: dict[int, Entry] = {}
         self.next_uid = 1
         self.pool = QThreadPool()
@@ -225,10 +230,11 @@ class MainWindow(QMainWindow):
         hdr = self.tree.header()
         hdr.setSectionResizeMode(QHeaderView.Interactive)
         hdr.setStretchLastSection(True)
-        widths = {COL_FILE: 220, COL_DUR: 80, COL_AUDIO: 200, COL_STATUS: 150}
+        widths = {COL_FILE: 220, COL_DUR: 80, COL_AUDIO: 200, COL_STATUS: 150, COL_FORMAT: 110}
         for c in range(len(HEADERS)):
             self.tree.setColumnWidth(c, widths.get(c, 80))
         tips = {
+            COL_FORMAT: "Result of the format check against the selected profile (details below)",
             COL_I: "Integrated (programme) loudness, LUFS",
             COL_LRA: "Loudness range, LU",
             COL_TP: "Maximum true peak (4× oversampled), dBTP",
@@ -378,7 +384,7 @@ class MainWindow(QMainWindow):
             render_png(self.graph.data, path)
             self.statusBar().showMessage(f"Graph saved to {path}", 6000)
         except OSError as ex:
-            QMessageBox.critical(self, APP_NAME, str(ex))
+            QMessageBox.critical(self, DISPLAY_NAME, str(ex))
 
     def _build_settings_panel(self) -> QWidget:
         panel = QWidget()
@@ -387,7 +393,26 @@ class MainWindow(QMainWindow):
         v = QVBoxLayout(panel)
         v.setContentsMargins(6, 0, 0, 0)
 
-        g_target = QGroupBox("Target")
+        g_prof = QGroupBox("Format profile")
+        pv = QVBoxLayout(g_prof)
+        self.profile_combo = QComboBox()
+        for pr in self.profiles.all():
+            self.profile_combo.addItem(pr.name, pr.id)
+        self.profile_combo.addItem("None – loudness only", "")
+        self.profile_combo.currentIndexChanged.connect(self._on_profile_changed)
+        pv.addWidget(self.profile_combo)
+        self.profile_desc = QLabel()
+        self.profile_desc.setWordWrap(True)
+        self.profile_desc.setStyleSheet("color: palette(mid);")
+        pv.addWidget(self.profile_desc)
+        if self.profiles.error:
+            err = QLabel(f"Profiles file error: {self.profiles.error}")
+            err.setWordWrap(True)
+            err.setStyleSheet("color: #d73a49;")
+            pv.addWidget(err)
+        v.addWidget(g_prof)
+
+        g_target = QGroupBox("Loudness target")
         f = QFormLayout(g_target)
         self.preset = QComboBox()
         for name, _, _ in PRESETS:
@@ -537,6 +562,9 @@ class MainWindow(QMainWindow):
         self.suffix.setText(str(q.value("suffix", d.suffix)))
         self.overwrite.setChecked(q.value("overwrite", False) in (True, "true", "1"))
         self.mode_buttons.get(str(q.value("mode", d.mode)), self.mode_buttons[MODE_BOTH]).setChecked(True)
+        idx = self.profile_combo.findData(str(q.value("profile", DEFAULT_PROFILE_ID)))
+        self.profile_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._show_profile_desc()
         self.last_dir = str(q.value("last_dir", str(Path.home())))
         cols = q.value("columns")
         if cols is not None:
@@ -554,11 +582,37 @@ class MainWindow(QMainWindow):
         for k, v in (("target", s.target_lufs), ("ceiling", s.true_peak), ("tolerance", s.tolerance_lu),
                      ("attack", s.attack_ms), ("release", s.release_ms), ("clip", s.clip),
                      ("dual_mono", s.dual_mono), ("pairing", s.pairing), ("out_dir", s.output_dir), ("suffix", s.suffix),
-                     ("overwrite", s.overwrite), ("mode", s.mode), ("last_dir", self.last_dir)):
+                     ("overwrite", s.overwrite), ("mode", s.mode), ("last_dir", self.last_dir),
+                     ("profile", self.profile_combo.currentData() or "")):
             q.setValue(k, v)
         q.setValue("geometry", self.saveGeometry())
         q.setValue("settings_version", SETTINGS_VERSION)
         q.setValue("columns", self.tree.header().saveState())
+
+    def current_profile(self) -> Optional[Profile]:
+        return self.profiles.get(self.profile_combo.currentData())
+
+    def _show_profile_desc(self) -> None:
+        pr = self.current_profile()
+        self.profile_desc.setText(pr.description if pr else "Only loudness is measured; the format is not checked.")
+
+    def _on_profile_changed(self, *_):
+        self._show_profile_desc()
+        if getattr(self, "_loading", False):
+            return
+        pr = self.current_profile()
+        if pr is not None and pr.loudness.enabled:
+            lo = pr.loudness
+            self._loading = True
+            self.target.setValue(lo.target_lufs)
+            self.ceiling.setValue(lo.true_peak)
+            self.tolerance.setValue(lo.tolerance_lu)
+            self.dual_mono.setChecked(lo.dual_mono)
+            idx = self.pairing.findData(lo.pairing)
+            if idx >= 0:
+                self.pairing.setCurrentIndex(idx)
+            self._loading = False
+        self._on_target_changed()
 
     def _on_preset(self, idx: int) -> None:
         if getattr(self, "_loading", False) or idx >= len(PRESETS):
@@ -602,7 +656,9 @@ class MainWindow(QMainWindow):
                           else "Hard-clip at 0 dBFS when gain overloads")
 
     def _analysis_key(self) -> tuple:
-        return (self.dual_mono.isChecked(), self.pairing.currentData())
+        pr = self.current_profile()
+        # a profile with video requirements needs the video bitstream scan
+        return (self.dual_mono.isChecked(), self.pairing.currentData(), bool(pr is not None and pr.video is not None))
 
     def _choose_out_dir(self):
         d = QFileDialog.getExistingDirectory(self, "Output folder", self.out_dir.text() or self.last_dir)
@@ -661,9 +717,10 @@ class MainWindow(QMainWindow):
         try:
             ffmpeg_path()
         except FFmpegError as ex:
-            QMessageBox.critical(self, APP_NAME, str(ex))
+            QMessageBox.critical(self, DISPLAY_NAME, str(ex))
             return
         settings = self.settings()
+        profile = self.current_profile()
         for e in entries:
             if e.state in ("analyzing", "exporting") or (e.state == "queued" and e.status):
                 continue
@@ -673,7 +730,7 @@ class MainWindow(QMainWindow):
             if kind == "analyze":
                 e.analysis_key = self._analysis_key()
             self._render_entry(e)
-            self.pool.start(Task(e.uid, e.job, settings, kind, self.cancel, self.signals))
+            self.pool.start(Task(e.uid, e.job, settings, kind, self.cancel, self.signals, profile))
         self._update_actions()
 
     def _on_progress(self, uid: int, frac: float, text: str) -> None:
@@ -731,6 +788,22 @@ class MainWindow(QMainWindow):
         job = e.job
         info = job.info
         it.setText(COL_DUR, fmt_duration(info.duration) if info else "")
+        # format check: re-evaluated on every render, so profile and target changes apply at once
+        pr = self.current_profile()
+        if pr is None:
+            job.format_report = None
+        elif info is not None and e.state in ("ready", "exported"):
+            job.format_report = evaluate(job, pr, s)
+        fr = job.format_report
+        if fr is not None and e.state in ("ready", "exported"):
+            n = len([i for i in fr.items if i.status == "fail"])
+            text = {"pass": "OK", "warn": "OK (warnings)"}.get(fr.verdict, f"{n} problem{'s' if n != 1 else ''}")
+            it.setText(COL_FORMAT, text)
+            it.setForeground(COL_FORMAT, GOOD if fr.verdict == "pass" else WARN if fr.verdict == "warn" else BAD)
+            it.setToolTip(COL_FORMAT, f"{fr.profile_name}: {fr.summary()}")
+        else:
+            it.setText(COL_FORMAT, "")
+            it.setToolTip(COL_FORMAT, "")
         audio = {st.type_index: st for st in info.audio_streams} if info else {}
         progs = job.programs
         if len(progs) == 1:
@@ -943,17 +1016,17 @@ class MainWindow(QMainWindow):
     def export_selected(self):
         targets = [e for e in self._targets() if e.state in ("ready", "exported")]
         if not targets:
-            QMessageBox.information(self, APP_NAME, "Nothing to export yet - wait for the analysis to finish.")
+            QMessageBox.information(self, DISPLAY_NAME, "Nothing to export yet - wait for the analysis to finish.")
             return
         s = self.settings()
         if s.output_dir and not Path(s.output_dir).is_dir():
             try:
                 Path(s.output_dir).mkdir(parents=True, exist_ok=True)
             except OSError as ex:
-                QMessageBox.critical(self, APP_NAME, f"Cannot create output folder:\n{ex}")
+                QMessageBox.critical(self, DISPLAY_NAME, f"Cannot create output folder:\n{ex}")
                 return
         if not s.suffix and not s.output_dir:
-            QMessageBox.warning(self, APP_NAME, "Set a file name suffix or a different output folder, "
+            QMessageBox.warning(self, DISPLAY_NAME, "Set a file name suffix or a different output folder, "
                                                 "otherwise the source files would be overwritten.")
             return
         for e in targets:
@@ -984,7 +1057,7 @@ class MainWindow(QMainWindow):
             write_report(jobs, self.settings(), path)
             self.statusBar().showMessage(f"Report saved to {path}", 6000)
         except OSError as ex:
-            QMessageBox.critical(self, APP_NAME, f"Cannot write report:\n{ex}")
+            QMessageBox.critical(self, DISPLAY_NAME, f"Cannot write report:\n{ex}")
 
     def open_output_folder(self):
         sel = self._selected_entries()
@@ -1001,9 +1074,10 @@ class MainWindow(QMainWindow):
         except FFmpegError:
             ff = "not found"
         QMessageBox.about(
-            self, f"About {APP_NAME}",
-            f"<b>{APP_NAME} {__version__}</b><br>"
-            "EBU R128 / ITU-R BS.1770-4 loudness and true-peak meter and normaliser.<br><br>"
+            self, f"About {DISPLAY_NAME}",
+            f"<b>{DISPLAY_NAME} {__version__}</b><br>"
+            "Checks broadcast files against a format profile (container, video, audio, time code)<br>"
+            "and measures / normalises EBU R128 / ITU-R BS.1770-4 loudness and true peak.<br><br>"
             "Measurement and processing use FFmpeg (ebur128, alimiter filters).<br>"
             f"<small>FFmpeg: {ff}</small><br><br>"
             "FFmpeg is licensed under the GNU GPL; see https://ffmpeg.org/legal.html",
@@ -1011,7 +1085,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev):
         if self._busy():
-            r = QMessageBox.question(self, APP_NAME, "Processing is still running. Cancel it and quit?")
+            r = QMessageBox.question(self, DISPLAY_NAME, "Processing is still running. Cancel it and quit?")
             if r != QMessageBox.Yes:
                 ev.ignore()
                 return

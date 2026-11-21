@@ -8,8 +8,10 @@ from pathlib import Path
 
 from . import __version__
 from .ffmpeg import FFmpegError
-from .programs import PAIRING_AUTO, PAIRINGS
-from .processing import MODE_BOTH, MODE_LIMIT, MODE_LOUDNESS, FileJob, Settings, analyze, export
+from .programs import PAIRINGS
+from .check import run_check
+from .processing import MODE_BOTH, MODE_LIMIT, MODE_LOUDNESS, FileJob, Settings, export
+from .profiles import DEFAULT_PROFILE_ID, ProfileSet
 from .report import job_timecode, text_report, write_loudness_log, write_peak_log, write_report
 
 
@@ -17,20 +19,30 @@ def build_parser() -> argparse.ArgumentParser:
     d = Settings()
     p = argparse.ArgumentParser(
         prog="broadcastchecker --cli",
-        description="Measure EBU R128 loudness / true peak and optionally export conformed copies.",
+        description="Check media files against a broadcast format profile (container, video, audio, "
+                    "time code, EBU R128 loudness) and optionally export loudness-conformed copies.",
     )
-    p.add_argument("files", nargs="+", help="audio or video files")
-    p.add_argument("-e", "--export", action="store_true", help="write conformed copies (default: only measure)")
+    p.add_argument("files", nargs="*", help="media files")
+    p.add_argument("--profile", default=DEFAULT_PROFILE_ID,
+                   help=f"format profile to check against (default {DEFAULT_PROFILE_ID}); 'none' = loudness only")
+    p.add_argument("--profiles-file", metavar="JSON", help="additional / overriding profiles (JSON list)")
+    p.add_argument("--list-profiles", action="store_true", help="list the available profiles and exit")
+    p.add_argument("--read-limit", type=float, default=0.0, metavar="MBIT",
+                   help="read files at most this fast (Mbit/s; default unlimited)")
+    p.add_argument("-e", "--export", action="store_true", help="write loudness-conformed copies (default: only check)")
     p.add_argument("-m", "--mode", choices=[MODE_BOTH, MODE_LOUDNESS, MODE_LIMIT], default=MODE_BOTH,
                    help="both = loudness + true-peak limiter (default), loudness = gain only, limit = limiter only")
-    p.add_argument("-t", "--target", type=float, default=d.target_lufs, help="target integrated loudness, LUFS (default -23)")
-    p.add_argument("-p", "--true-peak", type=float, default=d.true_peak, help="true-peak ceiling, dBTP (default -3)")
-    p.add_argument("--tolerance", type=float, default=d.tolerance_lu, help="loudness tolerance, LU (default 0.5)")
+    p.add_argument("-t", "--target", type=float, default=None,
+                   help=f"target integrated loudness, LUFS (default: the profile's, {d.target_lufs:g})")
+    p.add_argument("-p", "--true-peak", type=float, default=None,
+                   help=f"true-peak ceiling, dBTP (default: the profile's, {d.true_peak:g})")
+    p.add_argument("--tolerance", type=float, default=None,
+                   help=f"loudness tolerance, LU (default: the profile's, {d.tolerance_lu:g})")
     p.add_argument("--attack", type=float, default=d.attack_ms, help="limiter attack, ms")
     p.add_argument("--release", type=float, default=d.release_ms, help="limiter release, ms")
     p.add_argument("--no-clip", action="store_true", help="never hard-clip")
-    p.add_argument("--dual-mono", action="store_true", help="measure mono as dual-mono")
-    p.add_argument("--pairing", choices=list(PAIRINGS), default=PAIRING_AUTO,
+    p.add_argument("--dual-mono", action="store_true", default=None, help="measure mono as dual-mono")
+    p.add_argument("--pairing", choices=list(PAIRINGS), default=None,
                    help="auto = pair consecutive mono tracks into stereo programmes (default), "
                         "pairs = also split multichannel streams into channel pairs, streams = each stream alone")
     p.add_argument("-o", "--output-dir", default="", help="output folder (default: next to the source)")
@@ -42,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="write the loudness curve (momentary, short-term, integrated, true peak per 100 ms) to a CSV")
     p.add_argument("--graph", metavar="DIR", help="save loudness-over-time graphs (PNG) into DIR")
     p.add_argument("-q", "--quiet", action="store_true", help="no progress output")
-    p.add_argument("--version", action="version", version=f"BroadcastFileChecker {__version__}")
+    p.add_argument("--version", action="version", version=f"Broadcast File Checker {__version__}")
     return p
 
 
@@ -62,10 +74,32 @@ def _setup_streams() -> None:
 
 def main(argv: list[str]) -> int:
     _setup_streams()
-    a = build_parser().parse_args(argv)
-    s = Settings(mode=a.mode, target_lufs=a.target, true_peak=a.true_peak, tolerance_lu=a.tolerance,
-                 attack_ms=a.attack, release_ms=a.release, clip=not a.no_clip, dual_mono=a.dual_mono, pairing=a.pairing,
-                 output_dir=a.output_dir, suffix=a.suffix, overwrite=a.overwrite)
+    parser = build_parser()
+    a = parser.parse_args(argv)
+    profiles = ProfileSet(a.profiles_file)
+    if profiles.error:
+        print(f"error: {profiles.error}", file=sys.stderr)
+        return 2
+    if a.list_profiles:
+        for pr in profiles.all():
+            mark = " (default)" if pr.id == DEFAULT_PROFILE_ID else ""
+            print(f"{pr.id}{mark}\n    {pr.name}\n    {pr.description}")
+        return 0
+    if not a.files:
+        parser.error("no files given")
+    profile = None
+    if a.profile.lower() != "none":
+        profile = profiles.get(a.profile)
+        if profile is None:
+            print(f"error: unknown profile '{a.profile}' (see --list-profiles)", file=sys.stderr)
+            return 2
+    s = profile.settings() if profile else Settings()
+    s.mode, s.attack_ms, s.release_ms, s.clip = a.mode, a.attack, a.release, not a.no_clip
+    s.output_dir, s.suffix, s.overwrite = a.output_dir, a.suffix, a.overwrite
+    for attr, val in (("target_lufs", a.target), ("true_peak", a.true_peak), ("tolerance_lu", a.tolerance),
+                      ("dual_mono", a.dual_mono), ("pairing", a.pairing)):
+        if val is not None:
+            setattr(s, attr, val)
     if a.export and not s.suffix and not s.output_dir:
         print("error: an empty suffix needs --output-dir (sources are never overwritten)", file=sys.stderr)
         return 2
@@ -81,8 +115,8 @@ def main(argv: list[str]) -> int:
         job = FileJob(path)
         jobs.append(job)
         try:
-            analyze(job, s, prog)
-            if a.export:
+            run_check(job, profile, s, prog, read_limit_mbps=a.read_limit)
+            if a.export and job.programs:
                 export(job, s, prog)
         except FFmpegError as e:
             job.error = str(e)
@@ -91,10 +125,20 @@ def main(argv: list[str]) -> int:
             print("\ninterrupted", file=sys.stderr)
             return 130
         if not a.quiet and sys.stderr.isatty():
-            print("\r" + " " * 50 + "\r", end="", file=sys.stderr)
+            print("\r" + " " * 60 + "\r", end="", file=sys.stderr)
         print(text_report(job, s) + "\n", flush=True)
-        ok = s.file_goals_met(job.after) if a.export else s.file_conforms(job.before)
-        if job.info and not ok:
+        if job.info is None:
+            continue
+        if job.programs:
+            ok = s.file_goals_met(job.after) if (a.export and job.after) else s.file_conforms(job.before)
+        else:
+            ok = True
+        if job.format_report is not None:
+            # with --export, loudness is judged on the output; the format check covers everything else
+            fr = job.format_report
+            failed = [i for i in fr.items if i.status == "fail" and not (a.export and i.category == "loudness")]
+            ok = ok and not failed
+        if not ok:
             rc = rc or 3
     try:
         _write_outputs(a, jobs, s)

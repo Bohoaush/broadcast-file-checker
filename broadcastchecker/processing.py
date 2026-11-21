@@ -7,7 +7,7 @@ import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from .analysis import LoudnessResult, measure_graph
 from .ffmpeg import FFmpegError, has_encoder, run_ffmpeg
@@ -125,6 +125,8 @@ class FileJob:
     passes: int = 0
     notes: list[str] = field(default_factory=list)
     error: str = ""
+    video_scan: Optional[Any] = None  # esscan.EsScanResult of the MPEG-2 video bitstream
+    format_report: Optional[Any] = None  # formatcheck.FormatReport against the chosen profile
 
 
 ProgressFn = Callable[[float, str], None]

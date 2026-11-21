@@ -25,10 +25,18 @@ class StreamInfo:
     sample_fmt: str = ""
     bits_per_raw_sample: int = 0
     bit_rate: int = 0
+    bits_per_sample: int = 0
     # video
     width: int = 0
     height: int = 0
-    frame_rate: str = ""
+    frame_rate: str = ""  # average frame rate ("25/1")
+    r_frame_rate: str = ""
+    pix_fmt: str = ""
+    field_order: str = ""  # ffprobe: progressive, tt, bb, tb, bt
+    level: int = 0
+    sample_aspect_ratio: str = ""
+    display_aspect_ratio: str = ""
+    nb_frames: int = 0
     # common
     start_time: Optional[float] = None
     duration: Optional[float] = None
@@ -53,11 +61,21 @@ class StreamInfo:
                 bits.append(f"{round(self.bit_rate / 1000)} kb/s")
             return ", ".join(bits)
         if self.codec_type == "video":
-            s = self.codec_name
+            s = self.codec_name + (f" ({self.profile})" if self.profile else "")
             if self.width:
                 s += f", {self.width}x{self.height}"
+            if self.display_aspect_ratio and self.display_aspect_ratio not in ("0:1", "N/A"):
+                s += f" [{self.display_aspect_ratio}]"
+            if self.pix_fmt:
+                s += f", {self.pix_fmt}"
             if self.frame_rate and self.frame_rate not in ("0/0",):
                 s += f", {_fps(self.frame_rate)} fps"
+            scan = {"tt": "interlaced TFF", "bb": "interlaced BFF", "tb": "interlaced (top coded first, bottom first)",
+                    "bt": "interlaced (bottom coded first, top first)", "progressive": "progressive"}
+            if self.field_order in scan:
+                s += f", {scan[self.field_order]}"
+            if self.bit_rate:
+                s += f", {self.bit_rate / 1e6:g} Mb/s"
             if self.disposition.get("attached_pic"):
                 s += " (cover art)"
             return s
@@ -83,6 +101,7 @@ class MediaInfo:
     bit_rate: int = 0
     size: int = 0
     timecode: str = ""  # start timecode (e.g. "10:00:00:00"), if the file carries one
+    format_tags: dict = field(default_factory=dict)
     streams: list[StreamInfo] = field(default_factory=list)
 
     @property
@@ -101,6 +120,11 @@ class MediaInfo:
     def video_streams(self) -> list[StreamInfo]:
         return [s for s in self.streams if s.codec_type == "video"]
 
+    @property
+    def main_video(self) -> Optional[StreamInfo]:
+        """The first real video stream (not cover art)."""
+        return next((s for s in self.video_streams if not s.disposition.get("attached_pic")), None)
+
 
 def _fps(rate: str) -> str:
     try:
@@ -109,6 +133,10 @@ def _fps(rate: str) -> str:
         return f"{v:.3f}".rstrip("0").rstrip(".")
     except (ValueError, ZeroDivisionError):
         return rate
+
+
+def _rate(v) -> str:
+    return v if v and v != "0/0" else ""
 
 
 def _f(v) -> Optional[float]:
@@ -125,19 +153,20 @@ def _i(v) -> int:
         return 0
 
 
-def probe(path: str | Path) -> MediaInfo:
+def probe(path: str | Path, cancel=None, control=None) -> MediaInfo:
     path = str(path)
     if not Path(path).is_file():
         raise FFmpegError(f"file not found: {path}")
     fp = ffprobe_path()
     if fp:
-        return _probe_ffprobe(fp, path)
-    return _probe_ffmpeg(path)
+        return _probe_ffprobe(fp, path, cancel, control)
+    return _probe_ffmpeg(path, cancel, control)
 
 
-def _probe_ffprobe(fp: str, path: str) -> MediaInfo:
+def _probe_ffprobe(fp: str, path: str, cancel=None, control=None) -> MediaInfo:
     res = run_capture(
-        [fp, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]
+        [fp, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+        cancel=cancel, control=control,
     )
     if res.returncode != 0:
         raise FFmpegError(f"cannot read {path}:\n{res.stderr.strip()}")
@@ -153,6 +182,7 @@ def _probe_ffprobe(fp: str, path: str) -> MediaInfo:
         bit_rate=_i(fmt.get("bit_rate")),
         size=_i(fmt.get("size")),
         timecode=fmt_tags.get("timecode", ""),
+        format_tags=fmt_tags,
     )
     counters: dict[str, int] = {}
     for s in data.get("streams", []):
@@ -165,17 +195,25 @@ def _probe_ffprobe(fp: str, path: str) -> MediaInfo:
             codec_type=ctype,
             codec_name=s.get("codec_name", ""),
             codec_long_name=s.get("codec_long_name", ""),
-            profile=s.get("profile", "") if ctype == "audio" else "",
+            profile=s.get("profile", "") if ctype in ("audio", "video") else "",
             type_index=counters.get(ctype, 0),
             sample_rate=_i(s.get("sample_rate")),
             channels=_i(s.get("channels")),
             channel_layout=s.get("channel_layout", ""),
             sample_fmt=s.get("sample_fmt", ""),
             bits_per_raw_sample=_i(s.get("bits_per_raw_sample")) or _i(s.get("bits_per_sample")),
+            bits_per_sample=_i(s.get("bits_per_sample")),
             bit_rate=_i(s.get("bit_rate")),
             width=_i(s.get("width")),
             height=_i(s.get("height")),
-            frame_rate=s.get("avg_frame_rate") or s.get("r_frame_rate") or "",
+            frame_rate=_rate(s.get("avg_frame_rate")) or _rate(s.get("r_frame_rate")),
+            r_frame_rate=_rate(s.get("r_frame_rate")),
+            pix_fmt=s.get("pix_fmt", "") if ctype == "video" else "",
+            field_order=s.get("field_order", "") if ctype == "video" else "",
+            level=_i(s.get("level")) if ctype == "video" else 0,
+            sample_aspect_ratio=s.get("sample_aspect_ratio", "") if ctype == "video" else "",
+            display_aspect_ratio=s.get("display_aspect_ratio", "") if ctype == "video" else "",
+            nb_frames=_i(s.get("nb_frames")),
             start_time=_f(s.get("start_time")),
             duration=_f(s.get("duration")),
             language=tags.get("language", ""),
@@ -197,8 +235,8 @@ _IN_RE = re.compile(r"^Input #0, ([^,]+(?:,[^ ]+)*), from")
 _STREAM_RE = re.compile(r"^\s*Stream #0:(\d+)(?:\[[^\]]*\])?(?:\(([^)]*)\))?: (\w+): (.*)$")
 
 
-def _probe_ffmpeg(path: str) -> MediaInfo:
-    res = run_capture([ffmpeg_path(), "-hide_banner", "-i", path])
+def _probe_ffmpeg(path: str, cancel=None, control=None) -> MediaInfo:
+    res = run_capture([ffmpeg_path(), "-hide_banner", "-i", path], cancel=cancel, control=control)
     text = res.stderr
     if "Input #0" not in text:
         raise FFmpegError(f"cannot read {path}:\n{text.strip()[-2000:]}")
