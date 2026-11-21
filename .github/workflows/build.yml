@@ -1,0 +1,108 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    # Both platforms are built in the same Docker images as locally (tools/docker-build.sh):
+    # Linux in Ubuntu 22.04, Windows under Wine with Windows CPython + Nuitka/MinGW64.
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # The runner ships with only ~14 GB free; the Wine image (held by buildx and then loaded
+      # into Docker) doesn't fit. Drop preinstalled toolchains we never use (~30 GB).
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/local/lib/node_modules /opt/microsoft /opt/google
+          sudo docker image prune --all --force
+          df -h /
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/${{ matrix.platform }}.Dockerfile
+          tags: loudnessoffline-build-${{ matrix.platform }}
+          load: true
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
+
+      - name: Build LoudnessOffline
+        env:
+          SKIP_IMAGE_BUILD: "1"
+        run: tools/docker-build.sh ${{ matrix.platform }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LoudnessOffline-${{ matrix.platform }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  smoke-test-windows:
+    # The Windows build is compiled under Wine; prove it runs on a real Windows machine.
+    needs: build
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: LoudnessOffline-windows
+      - name: Measure and export a test file
+        shell: pwsh
+        run: |
+          Expand-Archive -Path (Get-ChildItem *.zip).FullName -DestinationPath app
+          $exe = "app\LoudnessOffline\LoudnessOffline.exe"
+          $ff = "app\LoudnessOffline\ffmpeg\bin\ffmpeg.exe"
+          & $ff -v error -f lavfi -i "sine=f=1000:d=5" -af "pan=stereo|c0=c0|c1=c0" -c:a pcm_s24le test.wav
+          # GUI-subsystem exe: wait for it explicitly and check the exit code
+          $p = Start-Process -FilePath $exe -ArgumentList "--cli","test.wav","-e","-t","-23","-o","out","-r","out\report.json","--peak-log","out\logs\peaks.csv","--graph","out\graphs" -Wait -NoNewWindow -PassThru
+          if ($p.ExitCode -ne 0) { throw "LoudnessOffline exited with $($p.ExitCode)" }
+          if (-not (Test-Path out\test_r128.wav)) { throw "export missing" }
+          if (-not (Test-Path out\logs\peaks.csv)) { throw "peak log missing" }
+          $png = Get-ChildItem out\graphs\*.png
+          if ($png.Count -lt 2) { throw "graphs missing" }
+          $png | ForEach-Object { "{0}  {1} bytes" -f $_.Name, $_.Length }
+          Get-Content out\report.json
+      - name: Upload graphs rendered on Windows (to check fonts/text by eye)
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke-test-graphs
+          path: out/graphs/*.png
+      - name: GUI starts
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "app\LoudnessOffline\LoudnessOffline.exe" -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) { throw "GUI exited early with code $($p.ExitCode)" }
+          Stop-Process -Id $p.Id
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, smoke-test-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
