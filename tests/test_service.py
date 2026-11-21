@@ -75,15 +75,16 @@ def test_growing_file_waits(env, xdcam_file, tmp_path):
     svc.update_config(dict(svc.config.to_dict(), stable_seconds=3))
     data = Path(xdcam_file).read_bytes()
     target = watch / "growing.mxf"
+    half = len(data) // 2
     with open(target, "wb") as f:  # a copy in progress
-        for i in range(0, len(data) // 2, 1 << 20):
-            f.write(data[i:i + (1 << 20)])
+        for i in range(0, half, 1 << 20):
+            f.write(data[i:min(i + (1 << 20), half)])  # stop at half: the rest is written below
             f.flush()
             svc.scan_now()
             time.sleep(0.15)
             r = rec(svc, "growing.mxf")
             assert r is None or r.status == WAITING
-        f.write(data[len(data) // 2:])
+        f.write(data[half:])
     wait_for(lambda: (x := rec(svc, "growing.mxf")) and x.status in (RUNNING, DONE), timeout=20)
 
 
