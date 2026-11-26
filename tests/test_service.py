@@ -143,6 +143,33 @@ def test_cancel_and_recheck(env, xdcam_file):
     wait_for(lambda: r.status == DONE)
 
 
+def test_profile_change_keeps_finished_results(env, xdcam_file):
+    svc, watch = env
+    shutil.copy(xdcam_file, watch / "p1.mxf")
+    svc.scan_now()
+    done = wait_for(lambda: (x := rec(svc, "p1.mxf")) and x.status == DONE and x)
+    finished_at = done.finished_at
+    svc.pause()
+    shutil.copy(xdcam_file, watch / "p2.mxf")
+    svc.scan_now()
+    queued = wait_for(lambda: (x := rec(svc, "p2.mxf")) and x.status == QUEUED and x)
+    cfg = svc.config.to_dict()
+    cfg["folders"][0]["profile"] = "loudness-only"
+    svc.update_config(cfg)
+    # the finished file is not checked again and keeps the profile its result belongs to
+    assert done.status == DONE and done.profile == "xdcam-hd422-1080i50"
+    assert queued.status == QUEUED and queued.profile == "loudness-only"
+    svc.resume()
+    wait_for(lambda: queued.status == DONE)
+    assert queued.result["format_check"]["profile"] == "loudness-only"
+    time.sleep(1.2)
+    assert done.status == DONE and done.finished_at == finished_at
+    # checking it again on request uses the folder's current profile
+    assert svc.recheck(done.id)
+    wait_for(lambda: done.status == DONE and done.finished_at != finished_at)
+    assert done.profile == "loudness-only"
+
+
 def test_modified_while_running_waits_again(env, xdcam_file):
     svc, watch = env
     r = _slow_running(svc, watch, xdcam_file, "m.mxf")

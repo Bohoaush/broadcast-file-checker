@@ -87,6 +87,8 @@ How it behaves:
   result follows the file, and its reports are re-issued under the new name.
 - **A file that changes while it is checked** is cancelled and checked again once it is stable.
   A file that disappears is cancelled. If it comes back (e.g. a share is remounted), its result is restored.
+- **Changing a folder's profile** applies to queued and new files. Finished files keep their
+  result; *Check again* checks them with the new profile.
 - **Conformed copies** can be exported automatically per watch folder: *when the check fails*
   or *for every file*. Each folder has its own output format (source format or a profile) and
   export folder; sub-folders are mirrored, and the export folder must be outside the watch

@@ -459,17 +459,17 @@ class Service:
             raise ValueError(f"unknown profile(s): {', '.join(sorted(set(unknown)))}")
         with self.cond:
             save_config(self.config_path, c)
-            # files of a folder whose profile changed are checked again
+            # a changed profile applies to files that haven't been checked yet (and to new files);
+            # finished files keep their result, running checks finish with the profile they started with
             new_profiles = {f.path: f.profile for f in c.folders}
             self.config = c
+            pending = (WAITING, QUEUED)
             for r in self.records.values():
                 p = new_profiles.get(r.folder)
-                if p is not None and p != r.profile:
+                if p is None or p == r.profile or r.id in self.active:
+                    continue
+                if r.status in pending or (r.status == MISSING and r.prev_status in pending + (RUNNING,)):
                     r.profile = p
-                    if r.id in self.active:
-                        self._cancel_run(r.id, "paused")
-                    elif r.status in (DONE, ERROR):
-                        self._queue(r, front=False)
                     self.store.save(r)
             self._changed()
         self._event("info", "Settings saved")
@@ -505,8 +505,10 @@ class Service:
                 self.active[r.id] = run
                 r.status, r.stage, r.progress, r.error = RUNNING, "Starting", 0.0, ""
                 r.started_at, r.finished_at, r.active_seconds = time.time(), 0.0, 0.0
-                path, profile_id, sig = r.path, r.profile, (r.size, r.mtime_ns)
                 wf = self._folder(r.folder)
+                if wf is not None:
+                    r.profile = wf.profile  # a check always uses the folder's current settings
+                path, profile_id, sig = r.path, r.profile, (r.size, r.mtime_ns)
                 export_rule = (wf.export, wf.export_format, wf.export_dir, wf.path) if wf else ("off", "", "", "")
                 requested = r.export_requested
                 self._save(r)
